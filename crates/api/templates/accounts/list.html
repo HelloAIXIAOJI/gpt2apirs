@@ -91,7 +91,7 @@
         <select name="scope" hx-get="/accounts/bulk/preview" hx-target="#scope-hint" hx-swap="outerHTML" hx-include="#batch-form">
           <option value="selected">勾选的账号</option>
           <option value="filtered">按当前筛选</option>
-          <option value="all">全部账号</option>
+          <option value="all">本桶全部账号</option>
         </select>
       </label>
       <span id="scope-hint" class="muted">只影响勾选的账号</span>
@@ -100,7 +100,6 @@
       <input type="hidden" name="keyword" value="{{ keyword }}">
       <input type="hidden" name="bucket" value="{{ bucket_slug }}">
       <button class="btn btn--ghost" type="submit" name="action" value="sync">同步</button>
-      <button class="btn btn--ghost" type="submit" name="action" value="sync_all">查询全部额度</button>
       <button class="btn btn--ghost" type="submit" name="action" value="refresh">刷新令牌</button>
       <button class="btn btn--ghost" type="submit" name="action" value="refresh_disable"
               onclick="return confirm('刷新目标账号的令牌；刷新失败的会被禁用（不是删除，之后可以在桶里重新启用）。继续？')">刷新令牌并禁用出错的</button>

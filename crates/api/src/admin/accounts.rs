@@ -206,8 +206,13 @@ pub struct BatchForm {
 }
 
 impl BatchForm {
+    /// 把批量表单里的筛选条件转成查询条件。
+    ///
+    /// **必须带 `bucket`**：不带就等于「不限桶」，在桶里点「按当前筛选」
+    /// 会把隔壁桶的账号也算进去（实测吃到过）。
     fn filters(&self) -> Filters {
         Filters {
+            bucket: self.bucket.clone(),
             status: self.status.clone(),
             plan: self.plan.clone(),
             keyword: self.keyword.clone(),
@@ -224,17 +229,27 @@ async fn scope_ids(
 ) -> Result<Vec<Uuid>, String> {
     let repo = AccountRepo::new(state.db.clone());
     match form.scope.as_str() {
-        "all" => Ok(repo
-            .list_all()
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|account| match forced_status {
-                Some(status) => account.status.as_str() == status,
-                None => true,
-            })
-            .map(|account| account.id)
-            .collect()),
+        // 「全部」= **当前桶**的全部。
+        //
+        // 原来这里调 `repo.list_all()`（裸 `select ... from accounts`，没有
+        // where），所以「全部」在桶里等于全库 —— 隔壁桶一起被动。
+        // 现在改成走同一个筛选入口，桶范围由 `filters.bucket` 决定：
+        // 在桶里操作 = 本桶；从桶总览发起（bucket 为空）= 全库。
+        "all" => {
+            let filters = Filters {
+                bucket: form.bucket.clone(),
+                status: forced_status.unwrap_or("").to_string(),
+                ..Filters::default()
+            };
+            let filter = filters.to_filter(0, 100_000);
+            Ok(repo
+                .list(&filter)
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|account| account.id)
+                .collect())
+        }
         "filtered" => {
             let mut filters = form.filters();
             if let Some(status) = forced_status {
@@ -250,7 +265,22 @@ async fn scope_ids(
                 .map(|account| account.id)
                 .collect())
         }
-        _ => Ok(form.ids.clone()),
+        // 勾选的：原样返回，但**带 `forced_status` 时要过一遍状态** ——
+        // 「移除异常账号」不能因为你勾中就把正常号一起删了。
+        _ => {
+            let Some(status) = forced_status else {
+                return Ok(form.ids.clone());
+            };
+            let mut ids = Vec::with_capacity(form.ids.len());
+            for id in &form.ids {
+                match repo.get_by_id(*id).await {
+                    Ok(Some(account)) if account.status.as_str() == status => ids.push(*id),
+                    Ok(_) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Ok(ids)
+        }
     }
 }
 
@@ -264,17 +294,14 @@ pub async fn batch(
         return Redirect::to("/").into_response();
     }
     let mut form = batch_form(&body);
-    // 两个一键动作先归一成普通动作 + 固定作用域
+    // 只归一动作名，**绝不动作用域** —— 作用域是用户选的，这里没有资格改。
+    //
+    // 曾经有两个「一键动作」在这里偷偷覆盖 scope（sync_all 改 all、
+    // remove_abnormal 改 filtered），结果在桶里点一下就动了隔壁桶。
     match form.action.as_str() {
-        "sync_all" => {
-            form.action = "sync".to_string();
-            form.scope = "all".to_string();
-        }
         "remove_abnormal" => {
             form.action = "delete".to_string();
-            if form.scope.is_empty() || form.scope == "selected" {
-                form.scope = "filtered".to_string();
-            }
+            // 强制只看异常号：这是这个动作的定义，不是覆盖作用域
             form.status = "abnormal".to_string();
         }
         _ => {}
@@ -534,13 +561,29 @@ pub async fn bulk_preview(
         filters.scope.clone()
     };
     let repo = AccountRepo::new(state.db.clone());
+    // `all` 也要按桶：这里的口径必须和真正执行时一致（`scope_ids` 的 all 分支），
+    // 否则提示「将影响全部 N 个」而实际只动本桶 —— 数字对不上比不给数字更糟。
     let count = match scope.as_str() {
-        "all" => repo.list_all().await.map(|items| items.len()),
+        "all" => {
+            let only_bucket = Filters {
+                bucket: filters.bucket.clone(),
+                ..Filters::default()
+            };
+            repo.count(&only_bucket.to_filter(0, 0))
+                .await
+                .map(|n| n.max(0) as usize)
+        }
         _ => repo.count(&filters.to_filter(0, 0)).await.map(|n| n.max(0) as usize),
     };
     let text = match count {
         Ok(n) => match scope.as_str() {
-            "all" => format!("将影响全部 {n} 个账号"),
+            "all" => {
+                if filters.bucket.trim().is_empty() || filters.bucket.trim() == "all" {
+                    format!("将影响全部桶的 {n} 个账号")
+                } else {
+                    format!("将影响本桶全部 {n} 个账号")
+                }
+            }
             "filtered" => format!("将影响当前筛选的 {n} 个账号"),
             _ => "只影响勾选的账号".to_string(),
         },
