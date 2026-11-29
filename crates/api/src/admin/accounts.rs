@@ -200,6 +200,9 @@ pub struct BatchForm {
     /// 当前所在的桶（返回列表时要带回去；空 = 桶总览）。
     #[serde(default)]
     pub bucket: String,
+    /// 批量移动的目标桶（只有 `move_bucket` 用）。
+    #[serde(default)]
+    pub target_bucket: String,
 }
 
 impl BatchForm {
@@ -291,7 +294,10 @@ pub async fn batch(
     match form.action.as_str() {
         "sync" => match crate::routes::accounts::sync_accounts(
             State(state.clone()),
-            axum::Json(BatchRequest { ids }),
+            axum::Json(BatchRequest {
+                ids,
+                disable_on_failure: false,
+            }),
         )
         .await
         {
@@ -308,7 +314,10 @@ pub async fn batch(
         },
         "refresh" => match crate::routes::accounts::refresh_tokens(
             State(state.clone()),
-            axum::Json(BatchRequest { ids }),
+            axum::Json(BatchRequest {
+                ids,
+                disable_on_failure: false,
+            }),
         )
         .await
         {
@@ -323,6 +332,53 @@ pub async fn batch(
                 &format!("刷新失败：{}", error_message(&error)),
             ),
         },
+        "refresh_disable" => {
+            // 逐个刷、失败的禁掉：靠的是后台批次里的 disable_on_failure 开关
+            match crate::routes::accounts::refresh_tokens(
+                State(state.clone()),
+                axum::Json(BatchRequest {
+                    ids,
+                    disable_on_failure: true,
+                }),
+            )
+            .await
+            {
+                Ok(batch) => Redirect::to(&with_param(
+                    &back,
+                    "op",
+                    &batch.operation_id.to_string(),
+                ))
+                .into_response(),
+                Err(error) => redirect_with_flash(
+                    &back,
+                    &format!("刷新并禁用失败：{}", error_message(&error)),
+                ),
+            }
+        }
+        "move_bucket" => {
+            let target = form.target_bucket.trim();
+            let Some(bucket_id) = target.parse::<Uuid>().ok() else {
+                return redirect_with_flash(&back, "请先选要移动到哪个桶");
+            };
+            let repo = AccountRepo::new(state.db.clone());
+            let (mut moved, mut failed) = (0, 0);
+            for id in ids {
+                let patch = gpt2apirs_account::repo::AccountPatch {
+                    bucket_id: Some(bucket_id),
+                    ..Default::default()
+                };
+                match repo.patch(id, &patch).await {
+                    Ok(_) => moved += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+            // 移动后账号池要重新载入，否则还在按旧的桶归属选号
+            let _ = state.pool.reload().await;
+            redirect_with_flash(
+                &back,
+                &format!("已移动 {moved} 个账号，失败 {failed} 个"),
+            )
+        }
         "enable" | "disable" => {
             let target = if form.action == "enable" { "normal" } else { "disabled" };
             let label = if target == "normal" { "启用" } else { "禁用" };
@@ -418,6 +474,7 @@ fn batch_form(body: &str) -> BatchForm {
         plan: String::new(),
         keyword: String::new(),
         bucket: String::new(),
+        target_bucket: String::new(),
     };
     for (key, value) in super::parse_form_pairs(body) {
         match key.as_str() {
@@ -432,6 +489,7 @@ fn batch_form(body: &str) -> BatchForm {
             "plan" => form.plan = value,
             "keyword" => form.keyword = value,
             "bucket" => form.bucket = value,
+            "target_bucket" => form.target_bucket = value,
             _ => {}
         }
     }
@@ -1020,7 +1078,10 @@ pub async fn refresh_token(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let request = BatchRequest { ids: vec![id] };
+    let request = BatchRequest {
+        ids: vec![id],
+        disable_on_failure: false,
+    };
     match crate::routes::accounts::refresh_tokens(State(state.clone()), axum::Json(request)).await {
         Ok(batch) => toast_only(
             StatusCode::OK,

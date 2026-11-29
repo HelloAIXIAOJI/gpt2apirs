@@ -9,8 +9,12 @@ const accounts = [];
 const problems = [];
 for (const [i, line] of lines.entries()) {
   const parts = line.split("----");
-  if (parts.length !== 4) { problems.push({ line: i + 1, reason: "段数=" + parts.length }); continue; }
-  const [email, password, totp, at] = parts.map((s) => s.trim());
+  // 3 段（邮箱/密码/TOTP）与 4 段（多一个 AT）都收：来源不同，格式会变
+  if (parts.length < 3 || parts.length > 4) {
+    problems.push({ line: i + 1, reason: "段数=" + parts.length });
+    continue;
+  }
+  const [email, password, totp, at = ""] = parts.map((s) => s.trim());
   if (!/^[^@\s]+@[^@\s]+$/.test(email)) { problems.push({ line: i + 1, reason: "邮箱格式可疑：" + email.slice(0, 20) }); continue; }
   if (password.length < 6) { problems.push({ line: i + 1, reason: "密码过短" }); continue; }
   if (!/^[A-Z2-7]{16,64}$/.test(totp)) { problems.push({ line: i + 1, reason: "TOTP 不是 base32：" + totp.slice(0, 8) }); continue; }

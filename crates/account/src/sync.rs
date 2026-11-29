@@ -219,26 +219,49 @@ pub fn spawn_sync_batch(
 }
 
 /// 批量刷新 access token（后台任务），立即返回操作 ID。
+/// 批量刷新令牌。
+///
+/// `disable_on_failure` 为真时，刷失败的账号会被**禁用**（不是删除）：
+/// 留着一个刷不动的号，只会被反复选中、反复失败。
 pub fn spawn_refresh_batch(
     pool: Arc<AccountPool>,
     progress: Arc<ProgressStore>,
     account_ids: Vec<Uuid>,
     deadline: Deadline,
     concurrency: usize,
+    disable_on_failure: bool,
 ) -> Uuid {
     let operation_id = progress.start(OperationKind::RefreshToken, account_ids.len());
     let store = progress.clone();
     tokio::spawn(async move {
         run_batch(&pool, &store, operation_id, account_ids, concurrency, move |pool, id| async move {
-            refresh_account_token(&pool, id, deadline)
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            match refresh_account_token(&pool, id, deadline).await {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    if disable_on_failure {
+                        disable_after_refresh_failure(&pool, id).await;
+                    }
+                    Err(error.to_string())
+                }
+            }
         })
         .await;
         store.finish(operation_id);
     });
     operation_id
+}
+
+/// 刷新失败后把账号禁用。
+///
+/// 写库失败只记日志：这是**附带动作**，不能因为它把「刷新失败」这个主结果盖掉。
+async fn disable_after_refresh_failure(pool: &AccountPool, account_id: Uuid) {
+    let patch = crate::repo::AccountPatch {
+        status: Some(crate::model::AccountStatus::Disabled),
+        ..Default::default()
+    };
+    if let Err(error) = pool.repo().patch(account_id, &patch).await {
+        tracing::warn!(account = %account_id, error = %error, "刷新失败后禁用账号时写库失败");
+    }
 }
 
 /// 通用批量执行器：受信号量限流，逐条记成功/失败。

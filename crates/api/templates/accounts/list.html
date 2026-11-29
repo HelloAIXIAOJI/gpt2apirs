@@ -102,6 +102,15 @@
       <button class="btn btn--ghost" type="submit" name="action" value="sync">同步</button>
       <button class="btn btn--ghost" type="submit" name="action" value="sync_all">查询全部额度</button>
       <button class="btn btn--ghost" type="submit" name="action" value="refresh">刷新令牌</button>
+      <button class="btn btn--ghost" type="submit" name="action" value="refresh_disable"
+              onclick="return confirm('刷新目标账号的令牌；刷新失败的会被禁用（不是删除，之后可以在桶里重新启用）。继续？')">刷新令牌并禁用出错的</button>
+      <select name="target_bucket" title="移动到哪个桶">
+        <option value="">移动到…</option>
+        {% for bucket in buckets %}
+        <option value="{{ bucket.id }}">{{ bucket.name }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn btn--ghost" type="submit" name="action" value="move_bucket">移动</button>
       <button class="btn btn--ghost" type="submit" name="action" value="enable">启用</button>
       <button class="btn btn--ghost" type="submit" name="action" value="disable">禁用</button>
       <button class="btn btn--ghost" type="submit" name="action" value="export">导出</button>

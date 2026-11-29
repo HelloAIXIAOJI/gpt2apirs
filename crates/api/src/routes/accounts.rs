@@ -668,6 +668,9 @@ pub struct BatchRequest {
     /// 目标账号；为空表示「全部需要处理的账号」。
     #[serde(default)]
     pub ids: Vec<Uuid>,
+    /// 刷新失败时是否把账号禁用（只有「刷新令牌并禁用出错账户」才传真）。
+    #[serde(default)]
+    pub disable_on_failure: bool,
 }
 
 /// 批量响应。
@@ -712,6 +715,7 @@ pub async fn refresh_tokens(
         ids.clone(),
         deadline,
         4,
+        body.disable_on_failure,
     );
     Ok(Json(BatchResponse {
         operation_id,
