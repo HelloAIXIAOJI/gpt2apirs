@@ -244,11 +244,17 @@ impl ImageTaskRepo {
     }
 
     /// 清掉过期的终态任务，返回删除行数。
+    ///
+    /// `hours <= 0` 表示不清理，直接返回 0。目前没有调用方，但先把语义定死：
+    /// 将来接到设置项上时，0 必须是「什么都不删」而不是「删最近 1 小时」。
     pub async fn purge_terminal_older_than(&self, hours: i64) -> Result<u64, StorageError> {
+        if hours <= 0 {
+            return Ok(0);
+        }
         let result = sqlx::query(
             "delete from image_tasks where status in ('succeeded', 'failed') and created_at < now() - make_interval(hours => $1::int)",
         )
-        .bind(hours.clamp(1, 24 * 365) as i32)
+        .bind(hours.min(24 * 365) as i32)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())

@@ -154,8 +154,15 @@ impl ImageAssetRepo {
     }
 
     /// 删除早于 N 小时的记录，返回被删记录的相对路径（供调用方删文件）。
+    /// 删掉早于 `hours` 小时的图片记录，返回被删的路径。
+    ///
+    /// `hours <= 0` 表示**不清理**，直接返回空 —— 绝不能在这里 `max(1)`：
+    /// 那会把「关掉」变成「删掉 1 小时前的所有图」，是最坏的一种误读。
     pub async fn purge_older_than(&self, hours: i64) -> Result<Vec<String>, StorageError> {
-        let window = format!("{} hours", hours.max(1));
+        if hours <= 0 {
+            return Ok(Vec::new());
+        }
+        let window = format!("{hours} hours");
         let rows: Vec<(String,)> = sqlx::query_as(SQL_PURGE)
             .bind(&window)
             .fetch_all(&self.pool)

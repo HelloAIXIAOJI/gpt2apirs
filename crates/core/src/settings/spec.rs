@@ -203,25 +203,30 @@ pub static NUMERIC_SPECS: &[NumericSpec] = &[
         restart_required: false,
         description: "图片稳定判定等待",
     },
+    // 默认 0 = 永不清理。
+    //
+    // 这两项会**删数据**，默认值绝不能是「开」：曾经默认 24 小时，
+    // 用户过几天回来发现图片全没了，而且根本不知道自己「设置」过什么。
+    // 要清就自己填小时数 —— 破坏性动作必须是一次明确的选择。
     NumericSpec {
         key: "image_retention_hours",
-        default: 24.0,
-        min: 1.0,
+        default: 0.0,
+        min: 0.0,
         max: None,
         kind: NumericKind::Integer,
         unit: Some("hours"),
         restart_required: false,
-        description: "图片保留时长",
+        description: "图片保留时长；0 = 永不清理（默认），填了才会按小时删旧的。",
     },
     NumericSpec {
         key: "log_retention_hours",
-        default: 24.0,
-        min: 1.0,
+        default: 0.0,
+        min: 0.0,
         max: None,
         kind: NumericKind::Integer,
         unit: Some("hours"),
         restart_required: false,
-        description: "日志保留时长",
+        description: "调用日志保留时长；0 = 永不清理（默认），填了才会按小时删旧的。",
     },
     NumericSpec {
         key: "console_request_timeout_secs",
@@ -396,6 +401,33 @@ mod tests {
 
     fn spec(key: &str) -> &'static NumericSpec {
         numeric_spec(key).unwrap_or_else(|| panic!("未找到规格: {key}"))
+    }
+
+    /// 会删用户数据的设置项，默认必须是「关」。
+    ///
+    /// 这几项一旦默认非 0，用户什么都不做也会丢数据 —— 曾经 image_retention_hours
+    /// 默认 24 小时，用户的图过几天就没了，还以为是自己哪里配错了。
+    /// 这条测试的作用就是：有人把默认改回非 0 时这里会红。
+    #[test]
+    fn destructive_settings_default_to_off() {
+        for key in ["image_retention_hours", "log_retention_hours"] {
+            let item = spec(key);
+            assert_eq!(item.default, 0.0, "{key} 默认必须是 0（永不清理）");
+            assert_eq!(item.min, 0.0, "{key} 必须允许填 0，否则关不掉");
+        }
+    }
+
+    /// 其它会写盘/删数据的开关也要默认关。
+    #[test]
+    fn destructive_string_switches_default_to_off() {
+        let prune = string_spec("account_prune_invalid_on_import")
+            .expect("导入清理开关应存在");
+        assert_eq!(prune.default, "off", "导入后删无效号必须默认关");
+        assert_eq!(
+            spec("image_archive_threshold_mb").default,
+            0.0,
+            "容量自动归档必须默认关（0 = 不归档）"
+        );
     }
 
     #[test]

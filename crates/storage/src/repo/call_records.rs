@@ -246,8 +246,15 @@ impl CallRecordRepo {
     }
 
     /// 删除早于 N 小时的记录，返回删除条数。
+    /// 删掉早于 `hours` 小时的调用日志，返回删除行数。
+    ///
+    /// `hours <= 0` 表示**不清理**，直接返回 0（同 image_assets 的理由：
+    /// `max(1)` 会把「关掉」变成「删最近一小时的日志」）。
     pub async fn purge_older_than(&self, hours: i64) -> Result<u64, StorageError> {
-        let window = format!("{} hours", hours.max(1));
+        if hours <= 0 {
+            return Ok(0);
+        }
+        let window = format!("{hours} hours");
         let result = sqlx::query(SQL_PURGE)
             .bind(&window)
             .execute(&self.pool)
