@@ -429,6 +429,13 @@ static STARTED: OnceLock<MockUpstream> = OnceLock::new();
 ///
 /// 需要 tokio 运行时。进程内只真正启动一次。
 pub async fn spawn() -> MockUpstream {
+    // 首次调用必须串行：`get` 之后再 `set` 不是原子的，两个测试并发进来会
+    // 各自起一个 mock，其中后 set 的那个覆盖 `STARTED`，先返回的那个成了
+    // 「没被登记、但把地址写进了环境变量」的孤儿 —— 表现就是
+    // `base_url() != mock.base()` 和 `mock.saw(...)` 为假，而且只在并发时出现。
+    static INIT: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let init = INIT.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _init_guard = init.lock().await;
     if let Some(existing) = STARTED.get() {
         return existing.clone();
     }
