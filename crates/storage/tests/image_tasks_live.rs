@@ -4,6 +4,12 @@ use gpt2apirs_storage::repo::{ImageTaskRepo, NewImageTask, TaskImageRow};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
+/// 这三个用例必须串行：`fail_unfinished` 会把**全表**的 queued/running 标成失败，
+/// 并发跑时会顺手打掉别的用例刚插入的那一行，表现为
+/// `mark_running` 返回 false（因为它要求 status = 'queued'）。
+/// 这不是产品缺陷，是用例之间在抢同一张表。
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn database_url() -> Option<String> {
     match std::env::var("DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => Some(url),
@@ -13,6 +19,7 @@ fn database_url() -> Option<String> {
 
 #[tokio::test]
 async fn insert_progress_finish_and_delete() {
+    let _serial = SERIAL.lock().await;
     let Some(url) = database_url() else {
         eprintln!("跳过：未设置 DATABASE_URL");
         return;
@@ -74,6 +81,7 @@ async fn insert_progress_finish_and_delete() {
 
 #[tokio::test]
 async fn fail_unfinished_marks_orphans() {
+    let _serial = SERIAL.lock().await;
     let Some(url) = database_url() else {
         eprintln!("跳过：未设置 DATABASE_URL");
         return;
@@ -112,6 +120,7 @@ async fn fail_unfinished_marks_orphans() {
 /// 仪表盘：图片任务按天 + 按模型的聚合要能算出来。
 #[tokio::test]
 async fn daily_and_by_model_aggregate_real_rows() {
+    let _serial = SERIAL.lock().await;
     let Some(url) = database_url() else {
         eprintln!("跳过：未设置 DATABASE_URL");
         return;
