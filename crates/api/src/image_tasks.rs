@@ -330,6 +330,41 @@ fn leak_mime(raw: &str) -> &'static str {
     }
 }
 
+/// 任务的整体预算。
+///
+/// 下限 60 秒：单是上游轮询就可能更久，比这更短只会误杀。
+pub(crate) fn task_budget(seconds: i64) -> std::time::Duration {
+    std::time::Duration::from_secs(seconds.clamp(60, 24 * 3600) as u64)
+}
+
+/// 超时时的失败原因。
+///
+/// 必须说明「上游可能已经出图」：这张图确实可能已经生成并扣了配额，
+/// 只是我们没等到。让用户去图库确认，比让 ta 直接重试更省额度。
+pub(crate) fn timeout_message(budget: std::time::Duration) -> String {
+    format!(
+        "任务超时：{} 秒内没跑完，已强制结束并释放并发名额。上游可能已生成，请先看图库再决定是否重试。",
+        budget.as_secs()
+    )
+}
+
+/// 给整个任务套一个硬超时。
+///
+/// `Deadline` 只在阶段之间查预算，卡在某个 await 上是查不出来的；
+/// 这里加的是真正的 wall-clock 上限，超时直接丢弃内层 future（请求随之取消）。
+pub(crate) async fn within_budget<F, T>(
+    budget: std::time::Duration,
+    work: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    match tokio::time::timeout(budget, work).await {
+        Ok(inner) => inner,
+        Err(_) => Err(timeout_message(budget)),
+    }
+}
+
 /// 任务落库（失败只记日志：数据库抖一下不该让任务本身失败）。
 async fn persist_new(state: &Arc<AppState>, task: &ImageTask) {
     let repo = gpt2apirs_storage::repo::ImageTaskRepo::new(state.db.clone());
@@ -433,9 +468,19 @@ async fn run_edit(
         return;
     }
     let bucket = key.as_ref().and_then(|key| key.bucket_id);
-    match crate::routes::image_flow::run_edit(&state, request, prepared.clone(), deadline, bucket)
-        .await
-    {
+    let budget = task_budget(state.settings.get_i64("image_task_timeout_secs"));
+    let call = crate::routes::image_flow::run_edit(
+        &state,
+        request,
+        prepared.clone(),
+        deadline,
+        bucket,
+    );
+    let outcome = within_budget(budget, async move {
+        call.await.map_err(|error| error.error.message())
+    })
+    .await;
+    match outcome {
         Ok(slots) => {
             // 与同步接口一致：生成成功才落盘参考图并写清单。
             let references = crate::references::persist_all(&prepared);
@@ -482,8 +527,8 @@ async fn run_edit(
                 persist_finish(&state, &task).await;
             }
         }
-        Err(error) => {
-            if let Some(task) = store.finish(id, Err(error.error.message()), input_tokens, 0) {
+        Err(message) => {
+            if let Some(task) = store.finish(id, Err(message), input_tokens, 0) {
                 persist_finish(&state, &task).await;
             }
         }
@@ -511,8 +556,13 @@ async fn run(
         .unwrap_or_else(|| "auto".to_string());
     let deadline = gpt2apirs_generate::default_request_deadline(&state.settings);
     let bucket = key.as_ref().and_then(|key| key.bucket_id);
-    let outcome =
-        match crate::routes::image_flow::run_generation(&state, request, deadline, bucket).await {
+    let budget = task_budget(state.settings.get_i64("image_task_timeout_secs"));
+    let call = crate::routes::image_flow::run_generation(&state, request, deadline, bucket);
+    let outcome = match within_budget(budget, async move {
+        call.await.map_err(|error| error.error.message())
+    })
+    .await
+    {
         Ok(slots) => {
             crate::routes::image_flow::record_assets(&state, &slots, &prompt, &[], key.as_ref()).await;
             let mut images = Vec::new();
@@ -540,7 +590,7 @@ async fn run(
                 _ => Ok(images),
             }
         }
-        Err(error) => Err(error.error.message()),
+        Err(message) => Err(message),
     };
     let output_tokens: i64 = match &outcome {
         Ok(images) => images
@@ -684,5 +734,39 @@ mod tests {
         store.insert(task());
         assert!(store.get(id_first).is_none(), "最老终态应被淘汰");
         assert_eq!(store.list(None).len(), 2);
+    }
+
+    #[test]
+    fn task_budget_clamps_to_sane_range() {
+        // 低于 60 秒会误杀：光是上游轮询就可能更久
+        assert_eq!(task_budget(0).as_secs(), 60);
+        assert_eq!(task_budget(59).as_secs(), 60);
+        assert_eq!(task_budget(900).as_secs(), 900);
+        // 上限一天：填错一个天文数字也不该把任务钉在那儿等一年
+        assert_eq!(task_budget(i64::MAX).as_secs(), 24 * 3600);
+    }
+
+    /// 卡住的活儿必须被掐断，而且要说清「上游可能已经出图」。
+    ///
+    /// 这条测试盯的是我们真正缺的那一环：`Deadline` 只在阶段之间查预算，
+    /// 卡在某个 await 上是查不出来的，任务会永远停在「生成中」并占着并发名额。
+    #[tokio::test]
+    async fn hanging_work_is_cut_off_and_reported() {
+        let budget = std::time::Duration::from_millis(10);
+        let outcome: Result<(), String> = within_budget(budget, async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(())
+        })
+        .await;
+        let message = outcome.expect_err("卡住的活儿必须被掐断");
+        assert!(message.contains("超时"), "{message}");
+        assert!(message.contains("图库"), "要提示先看图库再重试：{message}");
+    }
+
+    #[tokio::test]
+    async fn fast_work_passes_through_untouched() {
+        let budget = std::time::Duration::from_secs(5);
+        let outcome = within_budget(budget, async { Ok::<i32, String>(7) }).await;
+        assert_eq!(outcome, Ok(7));
     }
 }

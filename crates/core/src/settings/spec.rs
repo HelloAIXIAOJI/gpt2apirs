@@ -258,6 +258,22 @@ pub static NUMERIC_SPECS: &[NumericSpec] = &[
         restart_required: false,
         description: "文本结果缓存有效期；0 = 关闭",
     },
+    // 异步生图任务的**整体**硬超时。
+    //
+    // 原来只有 `Deadline`（阶段之间查预算），没有硬超时：某个 await 卡住时
+    // 任务会永远停在「生成中」，并且一直占着 `image_task_concurrency` 的名额
+    // （默认 2）。两个卡住的任务就能让异步生图彻底停摆。
+    // 默认 15 分钟：正常一次生图连轮询是 2～3 分钟，留足余量。
+    NumericSpec {
+        key: "image_task_timeout_secs",
+        default: 900.0,
+        min: 60.0,
+        max: None,
+        kind: NumericKind::Integer,
+        unit: Some("seconds"),
+        restart_required: false,
+        description: "异步生图任务的整体超时；超过就当失败结束并释放并发名额。",
+    },
     NumericSpec {
         key: "image_task_concurrency",
         default: 2.0,
@@ -447,6 +463,7 @@ mod tests {
             "console_request_timeout_secs",
             "refresh_account_interval_minute",
             "chat_cache_ttl_secs",
+            "image_task_timeout_secs",
             "image_task_concurrency",
             "proxy_enabled",
             "proxy_auto_refresh_minutes",
