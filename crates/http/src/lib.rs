@@ -394,7 +394,34 @@ mod imp {
             headers: &[(&str, String)],
             timeout: Option<Duration>,
         ) -> Result<BytesResponse> {
+            self.get_bytes_impl(url, headers, timeout, false).await
+        }
+
+        /// GET，**不跟随重定向**。
+        ///
+        /// 给「替用户去取一个第三方 URL」这种链路用：重定向目标在发送前校验不到，
+        /// 一个公网地址 302 到 `127.0.0.1` 就能绕过入口校验（SSRF）。
+        /// 这类链路宁可拒掉 3xx，也不要把请求发到看不见的地方去。
+        pub async fn get_bytes_without_redirect(
+            &self,
+            url: &str,
+            headers: &[(&str, String)],
+            timeout: Option<Duration>,
+        ) -> Result<BytesResponse> {
+            self.get_bytes_impl(url, headers, timeout, true).await
+        }
+
+        async fn get_bytes_impl(
+            &self,
+            url: &str,
+            headers: &[(&str, String)],
+            timeout: Option<Duration>,
+            stop_redirects: bool,
+        ) -> Result<BytesResponse> {
             let mut request = self.inner.get(url);
+            if stop_redirects {
+                request = request.redirect(wreq::redirect::Policy::none());
+            }
             if let Some(limit) = timeout {
                 request = request.timeout(limit);
             }
@@ -496,6 +523,16 @@ mod imp {
 
         /// 总是失败。
         pub async fn get_bytes(&self, _url: &str, _h: &[(&str, String)], _t: Option<Duration>) -> Result<BytesResponse> {
+            bail!("gpt2apirs-http 未启用 tls feature")
+        }
+
+        /// 总是失败。
+        pub async fn get_bytes_without_redirect(
+            &self,
+            _url: &str,
+            _h: &[(&str, String)],
+            _t: Option<Duration>,
+        ) -> Result<BytesResponse> {
             bail!("gpt2apirs-http 未启用 tls feature")
         }
 

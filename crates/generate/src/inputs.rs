@@ -3,7 +3,19 @@
 //! 图生图的图片来源在真实使用里非常杂，必须全都接住：
 //!
 //! 上游只认字节，所以这一步必须把上面全部归一。
+//!
+//! # 远程 URL 的 SSRF 防护
+//!
+//! `image_url` 是**调用方指定的地址**，由我们的服务去请求。不做任何校验的话，
+//! `http://169.254.169.254/latest/meta-data/` 或内网地址都会被我们取回来，
+//! 再当作参考图上传到上游 —— 等于一个开放的内网读文件通道。
+//!
+//! 所以这里有三道：
+//! 1. 解析出的**每一个** IP 都必须是公网地址（域名解析出多个也要全过）；
+//! 2. 不跟随重定向（302 到内网是绕过入口校验的经典手法）；
+//! 3. 非 http(s) 一律拒绝。
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -80,6 +92,10 @@ pub enum InputError {
     /// 仅支持 http/https。
     #[error("image_url must be an http or https URL")]
     NotHttpUrl,
+
+    /// 目标不是公网地址（SSRF 防护）。
+    #[error("image_url is not allowed: {0}")]
+    BlockedHost(String),
 
     /// 下载失败。
     #[error("image_url fetch failed: {0}")]
@@ -335,6 +351,138 @@ fn normalize(data: Vec<u8>, filename: String, mime: String) -> ResolvedImage {
     }
 }
 
+/// 从 URL 里取出主机与端口（默认 80/443）。
+///
+/// 不引 `url` crate：这里只需要主机名，多一个依赖不值当。
+/// 支持 `[::1]:8080` 这种 IPv6 字面量和 `user:pass@host` 的写法。
+fn host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    // 去掉 userinfo：`user:pass@host` 里 @ 之前的部分与目标无关
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, tail)) => tail,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    // IPv6 字面量必须带方括号，否则里面的冒号会被当成端口分隔
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(raw) => raw.parse().ok()?,
+            None => default_port,
+        };
+        return Some((host.to_string(), port));
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, raw)) => Some((host.to_string(), raw.parse().ok()?)),
+        None => Some((host_port.to_string(), default_port)),
+    }
+}
+
+/// 这个 IP 是不是可以对外发起请求的**公网**地址。
+///
+/// 标准库只给了 `is_private` / `is_loopback` 等几个，漏掉的恰恰是最常被拿来打 SSRF 的：
+/// CGNAT（100.64/10）、链路本地（169.254/16，云元数据就在这）、基准测试段（198.18/15）、
+/// 保留段（240/4）、文档段。所以这里逐段列全，宁可多拒几个。
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_private() || ip.is_link_local() {
+        return false;
+    }
+    if ip.is_broadcast() || ip.is_documentation() || ip.is_multicast() {
+        return false;
+    }
+    // 0.0.0.0/8：本网络
+    if a == 0 {
+        return false;
+    }
+    // 100.64.0.0/10：运营商级 NAT（RFC 6598）—— 参考实现漏的就是这一段
+    if a == 100 && (64..128).contains(&b) {
+        return false;
+    }
+    // 192.0.0.0/24：IETF 协议分配
+    if a == 192 && b == 0 && ip.octets()[2] == 0 {
+        return false;
+    }
+    // 198.18.0.0/15：基准测试
+    if a == 198 && (b == 18 || b == 19) {
+        return false;
+    }
+    // 240.0.0.0/4：保留（含 255.255.255.255 之外的一大片）
+    if a >= 240 {
+        return false;
+    }
+    true
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    // IPv4 映射地址：按里面的 IPv4 判（::ffff:127.0.0.1 必须拒）
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    let segments = ip.segments();
+    // fc00::/7 唯一本地地址
+    if segments[0] & 0xfe00 == 0xfc00 {
+        return false;
+    }
+    // fe80::/10 链路本地
+    if segments[0] & 0xffc0 == 0xfe80 {
+        return false;
+    }
+    // 2001:db8::/32 文档段
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return false;
+    }
+    true
+}
+
+/// 远端地址必须是公网；域名要**所有**解析结果都合格。
+///
+/// 只放飞第一个合格解析结果是不够的：攻击者可以用 DNS 返回一个公网地址
+/// 骗过校验、再在真正连接时换成内网地址，所以这里全量检查。
+pub async fn ensure_public_url(url: &str) -> Result<(), InputError> {
+    let Some((host, port)) = host_port(url) else {
+        return Err(InputError::NotHttpUrl);
+    };
+    let addrs: Vec<IpAddr> = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => {
+            let resolved: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|error| InputError::BlockedHost(format!("无法解析 {host}：{error}")))?
+                .collect();
+            if resolved.is_empty() {
+                return Err(InputError::BlockedHost(format!("{host} 没有任何解析结果")));
+            }
+            resolved.into_iter().map(|addr| addr.ip()).collect()
+        }
+    };
+    if let Some(bad) = addrs.iter().find(|ip| !is_public_ip(**ip)) {
+        return Err(InputError::BlockedHost(format!(
+            "{host} 解析到非公网地址 {bad}"
+        )));
+    }
+    Ok(())
+}
+
 async fn download(
     client: &Client,
     url: &str,
@@ -343,6 +491,8 @@ async fn download(
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(InputError::NotHttpUrl);
     }
+    // 先验地址，再发请求：校验必须发生在连接之前
+    ensure_public_url(url).await?;
     let budget = deadline
         .budget("image_fetch", Duration::from_secs(60))
         .unwrap_or(Duration::from_secs(60));
@@ -350,10 +500,16 @@ async fn download(
         ("Accept", "image/*,*/*;q=0.8".to_string()),
         ("User-Agent", FETCH_USER_AGENT.to_string()),
     ];
+    // 不跟随重定向：否则公网地址 302 到 127.0.0.1 就能绕过上面那道校验
     let response = client
-        .get_bytes(url, &headers, Some(budget))
+        .get_bytes_without_redirect(url, &headers, Some(budget))
         .await
         .map_err(|error| InputError::Fetch(error.to_string()))?;
+    if (300..400).contains(&response.status) {
+        return Err(InputError::BlockedHost(
+            "远程图片不允许重定向（可能指向内网）".to_string(),
+        ));
+    }
     if !(200..300).contains(&response.status) {
         return Err(InputError::Fetch(format!("HTTP {}", response.status)));
     }
@@ -378,6 +534,97 @@ async fn download(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// SSRF 防线：这些地址一个都不能放过去。
+    ///
+    /// 列的都是真实会被拿来做内网探测的段，尤其 169.254.169.254（云元数据）
+    /// 和 100.64.0.0/10（CGNAT，参考实现第一批就漏了它）。
+    #[test]
+    fn private_and_reserved_addresses_are_rejected() {
+        let blocked = [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.255",
+            "0.0.0.0",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fdff::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ];
+        for raw in blocked {
+            let ip: IpAddr = raw.parse().expect("合法 IP");
+            assert!(!is_public_ip(ip), "{raw} 不该被当成公网地址");
+        }
+    }
+
+    #[test]
+    fn real_public_addresses_pass() {
+        for raw in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255", // CGNAT 段的边界外
+            "100.128.0.1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = raw.parse().expect("合法 IP");
+            assert!(is_public_ip(ip), "{raw} 是公网地址，不该被误杀");
+        }
+    }
+
+    #[test]
+    fn host_port_handles_scheme_userinfo_and_ipv6() {
+        assert_eq!(host_port("https://a.example/x"), Some(("a.example".into(), 443)));
+        assert_eq!(host_port("http://a.example"), Some(("a.example".into(), 80)));
+        assert_eq!(host_port("http://a.example:8080/x?y"), Some(("a.example".into(), 8080)));
+        assert_eq!(host_port("http://u:p@a.example/x"), Some(("a.example".into(), 80)));
+        assert_eq!(host_port("http://[::1]:9000/x"), Some(("::1".into(), 9000)));
+        assert_eq!(host_port("http://[::1]/x"), Some(("::1".into(), 80)));
+        assert_eq!(host_port("ftp://a.example/x"), None, "只认 http(s)");
+        assert_eq!(host_port("http://"), None);
+    }
+
+    /// 走完整入口（不含 DNS）：字面量地址必须在校验阶段就被拒。
+    #[tokio::test]
+    async fn ensure_public_url_rejects_internal_literals() {
+        for url in [
+            "http://127.0.0.1/x.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.1.2.3/x.png",
+            "http://[::1]/x.png",
+            "http://100.64.0.1/x.png",
+        ] {
+            let error = ensure_public_url(url).await.expect_err("必须拒绝");
+            assert!(matches!(error, InputError::BlockedHost(_)), "{url} → {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_public_url_accepts_public_literal() {
+        ensure_public_url("https://1.1.1.1/x.png")
+            .await
+            .expect("公网地址应通过");
+    }
+
+    #[tokio::test]
+    async fn ensure_public_url_rejects_non_http() {
+        let error = ensure_public_url("file:///etc/passwd").await.expect_err("必须拒绝");
+        assert!(matches!(error, InputError::NotHttpUrl), "{error}");
+    }
 
     /// 一个最小的合法 PNG（64x48）。
     fn png_bytes() -> Vec<u8> {
