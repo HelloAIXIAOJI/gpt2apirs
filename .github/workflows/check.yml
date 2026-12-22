@@ -16,4 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets
+      # --locked：锁文件与 Cargo.toml 不一致时立刻红。
+      # 曾经因为只改了版本号没更新 Cargo.lock，发布构建（用 --locked）
+      # 在 release 那天才炸，前面所有检查全绿 —— 这类漂移必须在 push 时暴露。
+      - run: cargo check --workspace --all-targets --locked
