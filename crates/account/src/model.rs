@@ -59,10 +59,8 @@ impl AccountStatus {
         }
     }
 
-    /// 是否可作为图片请求的候选（仅 Normal）。
-    pub fn selectable_for_image(self) -> bool {
-        matches!(self, AccountStatus::Normal)
-    }
+    // 图片候选判断需要看 `restore_at`，所以它在 `impl Account` 上：
+    // 见 [`Account::selectable_for_image`]。
 
     /// 是否可作为文本请求的候选（Normal 或 Limited，文本不消耗图片配额）。
     pub fn selectable_for_text(self) -> bool {
@@ -301,8 +299,22 @@ impl Account {
     }
 
     /// 是否可以作为图片请求候选（业务层面）。
-    pub fn selectable_for_image(&self) -> bool {
-        self.status.selectable_for_image() && self.has_image_quota()
+    ///
+    /// 状态与配额一起算，并且**限流到期就放行**：
+    /// - `Normal` → 可用；
+    /// - `Limited` 且 `restore_at` 已过 → 放它进去试一次；
+    /// - `restore_at` 为空 → 不放行（不知道什么时候好，放开只会每次都白打）。
+    ///
+    /// 第二条就是「冷却到期自动探活」：上游说「3 分钟后再试」，3 分钟后
+    /// 立刻重试，不必等下一轮账号同步（默认 5 分钟）。试成功 `record_result`
+    /// 会把状态回正；又被限就再冷却一轮。
+    pub fn selectable_for_image(&self, now: DateTime<Utc>) -> bool {
+        let status_ok = match self.status {
+            AccountStatus::Normal => true,
+            AccountStatus::Limited => self.restore_at.is_some_and(|at| at <= now),
+            _ => false,
+        };
+        status_ok && self.has_image_quota()
     }
 
     /// 是否可以作为文本请求候选（业务层面）。
@@ -369,8 +381,9 @@ mod tests {
         assert!(quota_account(1, true, false).has_image_quota());
 
         // 选号的两个入口必须一致
-        assert!(quota_account(0, true, true).selectable_for_image());
-        assert!(!quota_account(0, true, false).selectable_for_image());
+        let now = Utc::now();
+        assert!(quota_account(0, true, true).selectable_for_image(now));
+        assert!(!quota_account(0, true, false).selectable_for_image(now));
     }
 
     #[test]
@@ -431,15 +444,44 @@ mod tests {
 
     #[test]
     fn selectable_rules() {
-        assert!(AccountStatus::Normal.selectable_for_image());
-        assert!(!AccountStatus::Limited.selectable_for_image());
-        assert!(!AccountStatus::Abnormal.selectable_for_image());
-        assert!(!AccountStatus::Disabled.selectable_for_image());
+        // 图片候选现在看 `Account::selectable_for_image(now)`（要读 restore_at）
+        let now = Utc::now();
+        let mut normal = quota_account(1, true, false);
+        assert!(normal.selectable_for_image(now));
+        normal.status = AccountStatus::Abnormal;
+        assert!(!normal.selectable_for_image(now));
+        normal.status = AccountStatus::Disabled;
+        assert!(!normal.selectable_for_image(now));
 
         // 文本允许限流号
         assert!(AccountStatus::Normal.selectable_for_text());
         assert!(AccountStatus::Limited.selectable_for_text());
         assert!(!AccountStatus::Abnormal.selectable_for_text());
+    }
+
+    /// 限流到期就该重新可选用 —— 这是「冷却到期自动探活」。
+    ///
+    /// 没有它，上游说「3 分钟后可以」，我们得等下一轮账号同步（默认 5 分钟）
+    /// 才恢复正常，白等两分钟。
+    #[test]
+    fn limited_account_is_selectable_once_cooldown_expires() {
+        let now = Utc::now();
+        let mut account = quota_account(0, true, false);
+        account.status = AccountStatus::Limited;
+
+        // 没有到期时间：不知道什么时候好，不放行
+        account.restore_at = None;
+        assert!(!account.selectable_for_image(now), "未知恢复时间不该放行");
+
+        // 还在冷却中：不放行
+        account.restore_at = Some(now + chrono::Duration::minutes(3));
+        assert!(!account.selectable_for_image(now), "冷却未到不该放行");
+
+        // 冷却到期：放行去探一次（配额这时可能已经被同步写回来了）
+        account.restore_at = Some(now - chrono::Duration::seconds(1));
+        account.quota = 1;
+        account.quota_confirmed = true;
+        assert!(account.selectable_for_image(now), "冷却到期应放行");
     }
 
     #[test]

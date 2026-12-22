@@ -181,10 +181,14 @@ where
             Err(error) => {
                 // 空图/内容策略不该扣成功计数，但失败计数要记
                 state.pool.mark_result(account_id, false).await.ok();
-                if error.kind.blames_account() {
-                    // 账号侧问题：走失效判定（内含保护期）
-                    state.pool.handle_invalid(account_id, &error.message).await.ok();
-                }
+                // 处置统一走 penalty：限流只冷却，凭证问题才走失效判定
+                crate::routes::penalty::penalize(
+                    &state,
+                    account_id,
+                    error.kind,
+                    &error.message,
+                )
+                .await;
                 let switch = error.kind.switch_account();
                 last_error = Some(SlotFailure::Generate(error));
                 if !switch {

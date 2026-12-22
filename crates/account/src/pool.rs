@@ -208,6 +208,13 @@ pub struct AccountPool {
     config: PoolConfig,
     snapshot: RwLock<Arc<Vec<Arc<Account>>>>,
     slots: DashMap<Uuid, Arc<Semaphore>>,
+    /// 每个账号一把刷新锁。
+    ///
+    /// refresh_token 是一次性轮换的：两个并发刷新会拿同一个 RT 去换两次，
+    /// 先到的成功并轮换，后到的必然 `invalid_grant` —— 而那个失败会被当成
+    /// 账号凭证失效。watcher 定时刷新和管理面「刷新令牌」按钮可以撞一起，
+    /// 所以刷新必须按账号串行。
+    refresh_locks: DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
     cursor: AtomicUsize,
     notify: Arc<Notify>,
     /// 按代理串取客户端（账号代理 → 全局出口 → 直连由外层实现）。
@@ -231,6 +238,7 @@ impl AccountPool {
             config,
             snapshot: RwLock::new(Arc::new(Vec::new())),
             slots: DashMap::new(),
+            refresh_locks: DashMap::new(),
             cursor: AtomicUsize::new(0),
             notify: Arc::new(Notify::new()),
             clients: std::sync::RwLock::new(None),
@@ -407,6 +415,35 @@ impl AccountPool {
         Ok(account)
     }
 
+    /// 取该账号的刷新锁（同一时刻只允许一个刷新在跑）。
+    pub fn refresh_guard(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks
+            .entry(id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// 给账号挂冷却：到 `wait` 之后才重新参与调度。
+    ///
+    /// 限流（429 / 上游说「请等待约 3 分钟」）走这里，不走 `handle_invalid`。
+    /// 返回冷却到什么时候，方便调用方回给客户端 `Retry-After`。
+    pub async fn cooldown(
+        &self,
+        id: Uuid,
+        error: &str,
+        wait: std::time::Duration,
+    ) -> Result<DateTime<Utc>, PoolError> {
+        // 冷却时长夹在 5 秒到 24 小时之间：解析出来的数可能是 0 或离谱的大数
+        let clamped = wait.clamp(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(24 * 3600),
+        );
+        let until = Utc::now() + ChronoDuration::from_std(clamped).unwrap_or_default();
+        let account = self.repo.apply_cooldown(id, error, until).await?;
+        self.upsert_snapshot(account).await;
+        Ok(until)
+    }
+
     /// 记录一次**文本**用途的结果（不扣图片配额）。
     pub async fn mark_text_result(&self, id: Uuid, success: bool) -> Result<Account, PoolError> {
         let account = self.repo.record_text_result(id, success).await?;
@@ -523,7 +560,7 @@ pub fn candidates(snapshot: &[Arc<Account>], filter: &SelectionFilter) -> Vec<Ar
             }
             // ① 业务准入
             let business_ok = match filter.purpose {
-                Purpose::Image => account.status.selectable_for_image() && account.has_image_quota(),
+                Purpose::Image => account.selectable_for_image(now) && account.has_image_quota(),
                 Purpose::Text => account.status.selectable_for_text(),
             };
             if !business_ok {

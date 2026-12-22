@@ -89,11 +89,13 @@ impl FailureKind {
             self,
             Self::TokenInvalid
                 | Self::Blocked
-                | Self::RateLimited
                 // 验证码卡住等于账号当前不可用：标异常，管理面才看得见
                 | Self::TurnstileRequired
                 | Self::ArkoseRequired
         )
+        // 注意 `RateLimited` **不在**这里：限流是暂时的，走冷却（见
+        // `Pool::cooldown`），不是失效判定。曾经把它列进来，导致连续两次
+        // 限流就把账号标成 abnormal、quota 归 0，从此再也选不上。
     }
 }
 
@@ -247,6 +249,24 @@ mod tests {
         assert!(!FailureKind::TurnstileRequired.switch_account());
     }
 
+    /// 限流是**暂时的**，不是账号坏了。
+    ///
+    /// 线上症状：一个号被限流 3 分钟，我们连续两次把它当「失效」处理，
+    /// `invalid_count` 涨到 2 超过保护期，账号就被标成 abnormal、quota 归 0，
+    /// 从此再也选不上 —— 3 分钟的限流变成永久下线。
+    #[test]
+    fn rate_limit_does_not_blame_the_account() {
+        assert!(
+            !FailureKind::RateLimited.blames_account(),
+            "限流只该冷却，不该走失效判定"
+        );
+        // 换号仍然有意义：别的号可能没被限
+        assert!(
+            FailureKind::RateLimited.switch_account(),
+            "限流要换号重试"
+        );
+    }
+
     #[test]
     fn request_errors_do_not_switch_accounts() {
         assert!(!FailureKind::InvalidRequest.switch_account());
@@ -330,7 +350,13 @@ mod tests {
     #[test]
     fn only_account_faults_blame_the_account() {
         assert!(FailureKind::TokenInvalid.blames_account());
-        assert!(FailureKind::RateLimited.blames_account());
+        // 限流曾经被列进来 —— 那是错的：它只是「现在不能用」，不是「这个号坏了」。
+        // 后果是连续两次限流就把账号标成 abnormal、quota 归 0，永久下线。
+        // 现在走冷却（`routes::penalty`），所以这里断言「不 blame」。
+        assert!(
+            !FailureKind::RateLimited.blames_account(),
+            "限流该冷却，不该判失效"
+        );
         // 内容策略和空图不是账号的错
         assert!(!FailureKind::ContentPolicy.blames_account());
         assert!(!FailureKind::EmptyImages.blames_account());

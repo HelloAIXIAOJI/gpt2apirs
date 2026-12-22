@@ -113,11 +113,17 @@ pub fn status_after_sync(current: AccountStatus, quota: i32, quota_unlimited: bo
 }
 
 /// 只刷新一个账号的 access token。
+///
+/// **按账号串行**：refresh_token 是一次性轮换的，两个并发刷新会拿同一个 RT
+/// 换两次 —— 先到的成功并轮换，后到的拿到 `invalid_grant`，然后被当成凭证失效。
+/// 锁要在读账号**之前**拿，否则后到的那个读到的还是旧的 RT，等于没串行。
 pub async fn refresh_account_token(
     pool: &AccountPool,
     account_id: Uuid,
     deadline: Deadline,
 ) -> Result<Account, RefreshError> {
+    let refresh_lock = pool.refresh_guard(account_id);
+    let _serial = refresh_lock.lock().await;
     let account = match pool.repo().get_by_id(account_id).await {
         Ok(Some(account)) => account,
         Ok(None) => {

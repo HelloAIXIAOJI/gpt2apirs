@@ -150,13 +150,14 @@ where
                 let _ = state.pool.mark_text_result(account_id, false).await;
                 let classified = error.downcast_ref::<GenerateError>();
                 if let Some(failure) = classified {
-                    if failure.kind.blames_account() {
-                        state
-                            .pool
-                            .handle_invalid(account_id, &failure.message)
-                            .await
-                            .ok();
-                    }
+                    // 处置统一走 penalty：限流只冷却，凭证问题才走失效判定
+                    crate::routes::penalty::penalize(
+                        &state,
+                        account_id,
+                        failure.kind,
+                        &failure.message,
+                    )
+                    .await;
                     if !failure.kind.switch_account() {
                         // 内容策略 / 验证码：换号没用，立刻停
                         last_error = Some(error);

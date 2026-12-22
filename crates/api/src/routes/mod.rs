@@ -7,6 +7,7 @@ pub mod conversations;
 pub mod admin;
 pub mod image_common;
 pub mod image_flow;
+pub mod penalty;
 pub mod image_tasks;
 pub mod images;
 pub mod dashboard;

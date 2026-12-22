@@ -444,6 +444,38 @@ impl AccountRepo {
         Ok(row_to_account(&row))
     }
 
+    /// 给账号挂一个**冷却**（限流/额度用尽），到 `until` 之前不再被选中。
+    ///
+    /// 与 [`Self::record_invalid`] 的区别是本质的：
+    /// - `record_invalid` 说「这个号坏了」，累加 `invalid_count`，攒够就 abnormal；
+    /// - 这里只说「这个号现在不能用」，**不动** `invalid_count`，到点自动放行。
+    ///
+    /// 把限流当成失效，曾经让一个限流 3 分钟的号被标成 abnormal、quota 归 0，
+    /// 从此再也选不上。
+    pub async fn apply_cooldown(
+        &self,
+        id: Uuid,
+        error: &str,
+        until: DateTime<Utc>,
+    ) -> Result<Account, AccountError> {
+        let row = sqlx::query(&format!(
+            "update accounts set \
+                 status        = 'limited', \
+                 restore_at    = $3, \
+                 last_error    = $2, \
+                 last_error_at = now() \
+             where id = $1 \
+             returning {COLUMNS}",
+        ))
+        .bind(id)
+        .bind(error)
+        .bind(until)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AccountError::NotFound(id))?;
+        Ok(row_to_account(&row))
+    }
+
     /// 清除失效痕迹（刷新成功后调用）。
     pub async fn clear_invalid(&self, id: Uuid) -> Result<Account, AccountError> {
         let row = sqlx::query(&format!(

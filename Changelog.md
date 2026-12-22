@@ -1,5 +1,15 @@
 ## 更新日志
 
+### 0.1.14
+
+- **修复：限流被当成「账号失效」，一个限流 3 分钟的号会被永久下线。**
+  - `RateLimited` 原来归在 `blames_account()` 里，走失效判定累加 `invalid_count`；超过保护期（`DEFER_INVALID_MAX_COUNT = 1`）就把账号标成 `abnormal`、`quota` 归 0，从此再也选不上。
+  - 现在限流只**冷却**：写 `status = limited` + `restore_at`，不动 `invalid_count`，到点自动放行。
+- 加入：从上游拒绝文本里解析等待时长（「请等待约 3 分钟」「约 **45 秒**」「wait about 2 hours and 15 minutes」），解析得到就按它冷却，解析不到用兜底（限流 60 秒 / 配额 300 秒）。
+- 加入：冷却到期自动探活 —— `Limited` 且 `restore_at` 已过就重新进入候选；成功一次 `record_result` 会把状态回正。以前要等下一轮账号同步（默认 5 分钟）才恢复。
+- 修复：刷新 token 没有按账号串行。refresh_token 是一次性轮换的，watcher 定时刷新和管理面「刷新令牌」撞一起时，后到的那个会拿到 `invalid_grant`，进而被当成凭证失效。现在每个账号一把刷新锁。
+- 调整：失败处置收敛到一个入口 `routes::penalty::penalize`，规则只写一次（限流→冷却、配额→冷却、凭证问题→失效判定、内容策略→不动账号）。
+
 ### 0.1.13
 
 - **安全修复：`image_url` 的 SSRF。** 以前我们只检查了 scheme 是不是 http/https，然后就按用户的地址去请求 —— `http://169.254.169.254/latest/meta-data/`、`http://192.168.1.1/` 这类地址都能取回来，再当作参考图上传到上游，等于开了一条内网读通道。
