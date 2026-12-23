@@ -66,6 +66,8 @@ pub struct ImageAssetQuery {
     pub account_id: Option<Uuid>,
     /// 起始时间。
     pub since: Option<DateTime<Utc>>,
+    /// 提示词关键词（大小写不敏感的子串匹配）。
+    pub keyword: Option<String>,
     /// 条数上限。
     pub limit: i64,
     /// 偏移。
@@ -118,15 +120,32 @@ impl ImageAssetRepo {
             .bind(query.since)
             .bind(query.limit.clamp(1, 200))
             .bind(query.offset.max(0))
+            .bind(normalize_keyword(query.keyword.as_deref()))
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
     }
 
-    /// 汇总。
+    /// 汇总（不带筛选）。
     pub async fn stats(&self, since: Option<DateTime<Utc>>) -> Result<ImageAssetStats, StorageError> {
+        self.stats_matching(&ImageAssetQuery {
+            since,
+            ..ImageAssetQuery::default()
+        })
+        .await
+    }
+
+    /// 汇总（与列表用同一组筛选条件）。
+    ///
+    /// 数量/体积必须和列表同源：筛了关键词却显示全库张数，等于骗人。
+    pub async fn stats_matching(
+        &self,
+        query: &ImageAssetQuery,
+    ) -> Result<ImageAssetStats, StorageError> {
         let (count, bytes): (i64, Option<i64>) = sqlx::query_as(SQL_STATS)
-            .bind(since)
+            .bind(query.since)
+            .bind(query.account_id)
+            .bind(normalize_keyword(query.keyword.as_deref()))
             .fetch_one(&self.pool)
             .await?;
         Ok(ImageAssetStats {
@@ -180,17 +199,34 @@ const SQL_INSERT: &str = r#"insert into image_assets
     api_key_id = excluded.api_key_id, api_key_prefix = excluded.api_key_prefix
   returning id"#;
 
+/// 关键词归一：空串/纯空白当「不筛」。
+///
+/// 别把空串传给 SQL：`''` 不是 `NULL`，`ilike '%'||''||'%'` 会匹配一切，
+/// 看起来没问题，但 `coalesce(prompt,'') ilike '%%'` 对 NULL 提示词也成立 ——
+/// 真正危险的是反过来写成 `not ilike` 时语义翻车。总之空就是空，别下传。
+fn normalize_keyword(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 const SQL_LIST: &str = r#"select id, rel_path, mime, bytes, width, height, account_id, prompt,
        api_key_id, api_key_prefix, created_at
   from image_assets
   where ($1::uuid is null or account_id = $1)
     and ($2::timestamptz is null or created_at >= $2)
+    and ($5::text is null or coalesce(prompt, '') ilike '%' || $5 || '%')
   order by created_at desc
   limit $3 offset $4"#;
 
 // sum(bigint) 在 PG 里是 numeric，必须显式转回 bigint，否则解码报类型不匹配
 const SQL_STATS: &str = r#"select count(*), coalesce(sum(bytes), 0)::bigint from image_assets
-  where ($1::timestamptz is null or created_at >= $1)"#;
+  where ($1::timestamptz is null or created_at >= $1)
+    and ($2::uuid is null or account_id = $2)
+    and ($3::text is null or coalesce(prompt, '') ilike '%' || $3 || '%')"#;
 
 const SQL_GET: &str = r#"select id, rel_path, mime, bytes, width, height, account_id, prompt,
        api_key_id, api_key_prefix, created_at

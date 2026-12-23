@@ -78,6 +78,73 @@ pub struct PanelQuery {
     /// 提示条。
     #[serde(default)]
     pub flash: Option<String>,
+    /// 提示词关键词（子串匹配，大小写不敏感）。
+    #[serde(default)]
+    pub keyword: Option<String>,
+    /// 只看某个账号。
+    #[serde(default)]
+    pub account: Option<uuid::Uuid>,
+    /// 只看最近 N 天（0/空 = 不限）。
+    #[serde(default)]
+    pub days: Option<i64>,
+}
+
+/// 当前生效的筛选条件。
+///
+/// 单独拎出来是因为它要同时喂给三处：查询、汇总、以及**所有链接**。
+/// 链接里漏一个条件，翻页就悄悄把筛选丢了 —— 桶那次就是这么错的。
+#[derive(Debug, Clone, Default)]
+struct ActiveFilters {
+    keyword: String,
+    account: String,
+    days: i64,
+}
+
+impl ActiveFilters {
+    fn from_query(query: &PanelQuery) -> Self {
+        Self {
+            keyword: query
+                .keyword
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+            account: query
+                .account
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            days: query.days.unwrap_or(0).max(0),
+        }
+    }
+
+    /// 拼在链接后面的部分（已 URL 编码）。
+    fn suffix(&self) -> String {
+        let mut out = String::new();
+        if !self.keyword.is_empty() {
+            out.push_str(&format!("&keyword={}", encode(&self.keyword)));
+        }
+        if !self.account.is_empty() {
+            out.push_str(&format!("&account={}", encode(&self.account)));
+        }
+        if self.days > 0 {
+            out.push_str(&format!("&days={}", self.days));
+        }
+        out
+    }
+
+    fn since(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        (self.days > 0).then(|| chrono::Utc::now() - chrono::Duration::days(self.days))
+    }
+}
+
+/// 账号下拉项。
+pub struct AccountOption {
+    /// 账号 id。
+    pub id: String,
+    /// 显示名。
+    pub label: String,
+    /// 是否选中。
+    pub selected: bool,
 }
 
 /// 页面数据（整页与局部共用）。
@@ -96,6 +163,22 @@ struct PanelData {
     archives: Vec<ArchiveRow>,
     tab_browse_href: String,
     tab_archive_href: String,
+    /// 局部刷新用的分页地址（htmx 走 `/gallery/panel`），同样带筛选。
+    prev_panel_href: String,
+    next_panel_href: String,
+    /// 局部刷新用的标签页地址。
+    tab_browse_panel_href: String,
+    tab_archive_panel_href: String,
+    /// 筛选表单的当前值（回填用）。
+    keyword: String,
+    /// 天数选项。
+    days: i64,
+    /// 账号下拉。
+    accounts: Vec<AccountOption>,
+    /// 没有筛选时的「清空」链接。
+    clear_href: String,
+    /// 有没有生效中的筛选（决定要不要显示清空/「共 N 张」的措辞）。
+    filtered: bool,
 }
 
 /// 整页。
@@ -149,6 +232,7 @@ pub async fn download_all(
             .list(&ImageAssetQuery {
                 account_id: None,
                 since: None,
+                keyword: None,
                 limit: 200,
                 offset,
             })
@@ -198,7 +282,7 @@ pub async fn panel(
     render(GalleryPanel { data })
 }
 
-async fn load(state: &AppState, query: &PanelQuery) -> PanelData {
+async fn load(state: &Arc<AppState>, query: &PanelQuery) -> PanelData {
     let tab = match query.tab.as_deref() {
         Some("archive") => "archive".to_string(),
         _ => "browse".to_string(),
@@ -206,7 +290,21 @@ async fn load(state: &AppState, query: &PanelQuery) -> PanelData {
     let page = query.page.unwrap_or(1).max(1);
     let repo = ImageAssetRepo::new(state.db.clone());
     let mut error = String::new();
-    let (count, bytes, total) = match repo.stats(None).await {
+    let filters = ActiveFilters::from_query(query);
+    let account_id = filters.account.parse::<uuid::Uuid>().ok();
+    let since = filters.since();
+    let keyword = (!filters.keyword.is_empty()).then(|| filters.keyword.clone());
+    // 汇总与列表用同一组条件：筛了关键词却显示全库张数，等于骗人
+    let (count, bytes, total) = match repo
+        .stats_matching(&ImageAssetQuery {
+            account_id,
+            since,
+            keyword: keyword.clone(),
+            limit: 1,
+            offset: 0,
+        })
+        .await
+    {
         Ok(stats) => (
             stats.count.to_string(),
             format_bytes(stats.bytes.max(0) as u64),
@@ -224,8 +322,9 @@ async fn load(state: &AppState, query: &PanelQuery) -> PanelData {
     let images = if tab == "browse" {
         match repo
             .list(&ImageAssetQuery {
-                account_id: None,
-                since: None,
+                account_id,
+                since,
+                keyword: keyword.clone(),
                 limit: size,
                 offset: (page - 1) * size,
             })
@@ -256,6 +355,19 @@ async fn load(state: &AppState, query: &PanelQuery) -> PanelData {
         Vec::new()
     };
 
+    // 所有链接都带上当前筛选：漏一个，翻页就悄悄把筛选丢了
+    let suffix = filters.suffix();
+    let accounts = crate::library::selectable_accounts(state)
+        .await
+        .into_iter()
+        .map(|(id, label)| AccountOption {
+            id: id.to_string(),
+            label,
+            selected: Some(id) == account_id,
+        })
+        .collect();
+    let filtered = !filters.keyword.is_empty() || account_id.is_some() || filters.days > 0;
+
     PanelData {
         tab: tab.clone(),
         count,
@@ -264,13 +376,22 @@ async fn load(state: &AppState, query: &PanelQuery) -> PanelData {
         images,
         page,
         pages,
-        prev_href: format!("/gallery?tab={tab}&page={}", (page - 1).max(1)),
-        next_href: format!("/gallery?tab={tab}&page={}", (page + 1).min(pages)),
+        prev_href: format!("/gallery?tab={tab}&page={}{suffix}", (page - 1).max(1)),
+        next_href: format!("/gallery?tab={tab}&page={}{suffix}", (page + 1).min(pages)),
         has_prev: page > 1,
         has_next: page < pages,
         archives,
-        tab_browse_href: "/gallery?tab=browse".to_string(),
-        tab_archive_href: "/gallery?tab=archive".to_string(),
+        tab_browse_href: format!("/gallery?tab=browse{suffix}"),
+        tab_archive_href: format!("/gallery?tab=archive{suffix}"),
+        prev_panel_href: format!("/gallery/panel?tab={tab}&page={}{suffix}", (page - 1).max(1)),
+        next_panel_href: format!("/gallery/panel?tab={tab}&page={}{suffix}", (page + 1).min(pages)),
+        tab_browse_panel_href: format!("/gallery/panel?tab=browse{suffix}"),
+        tab_archive_panel_href: format!("/gallery/panel?tab=archive{suffix}"),
+        keyword: filters.keyword.clone(),
+        days: filters.days,
+        accounts,
+        clear_href: "/gallery?tab=browse".to_string(),
+        filtered,
     }
 }
 
@@ -381,5 +502,103 @@ fn render<T: Template>(template: T) -> Response {
             format!("模板渲染失败：{error}"),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 链接必须带上当前筛选。
+    ///
+    /// 这条盯的是「翻页/切标签把筛选悄悄丢掉」那一类 bug：
+    /// 桶那次就是链接里漏了 bucket，点一下批量操作就跳回总览。
+    #[test]
+    fn suffix_carries_every_active_filter() {
+        let filters = ActiveFilters {
+            keyword: "橘猫".to_string(),
+            account: "11111111-1111-1111-1111-111111111111".to_string(),
+            days: 7,
+        };
+        let suffix = filters.suffix();
+        assert!(suffix.contains("keyword="), "关键词要进链接：{suffix}");
+        assert!(suffix.contains("account="), "账号要进链接：{suffix}");
+        assert!(suffix.contains("days=7"), "天数要进链接：{suffix}");
+        // 中文必须被编码，否则拼进 URL 就是坏链接
+        assert!(!suffix.contains('猫'), "中文应被百分号编码：{suffix}");
+    }
+
+    /// 模板真的把筛选渲染出来了（表单值回填、链接带参数、文案变化）。
+    ///
+    /// 模板是编译期检查字段名的，但「值有没有回填」「切换后链接带不带」
+    /// 这些只有渲染出来才看得见。
+    #[test]
+    fn panel_renders_filter_form_and_keeps_it_in_links() {
+        let data = PanelData {
+            tab: "browse".to_string(),
+            count: "1".to_string(),
+            bytes: "12 KB".to_string(),
+            error: String::new(),
+            // 分页块只在「有图片」时渲染，所以要放一张，否则测不到链接
+            images: vec![ImageCard {
+                url: "/images/a.jpg".to_string(),
+                thumb: "/image-thumbnails/a.jpg".to_string(),
+                title: "一只橘猫".to_string(),
+                meta: "2026-12-24 · 1 KB".to_string(),
+            }],
+            page: 1,
+            pages: 3,
+            prev_href: "/gallery?tab=browse&page=1&keyword=%E6%A9%98%E7%8C%AB".to_string(),
+            next_href: "/gallery?tab=browse&page=2&keyword=%E6%A9%98%E7%8C%AB".to_string(),
+            has_prev: false,
+            has_next: true,
+            archives: Vec::new(),
+            tab_browse_href: "/gallery?tab=browse&keyword=%E6%A9%98%E7%8C%AB".to_string(),
+            tab_archive_href: "/gallery?tab=archive&keyword=%E6%A9%98%E7%8C%AB".to_string(),
+            prev_panel_href: "/gallery/panel?tab=browse&page=1&keyword=%E6%A9%98%E7%8C%AB".to_string(),
+            next_panel_href: "/gallery/panel?tab=browse&page=2&keyword=%E6%A9%98%E7%8C%AB".to_string(),
+            tab_browse_panel_href: "/gallery/panel?tab=browse&keyword=%E6%A9%98%E7%8C%AB".to_string(),
+            tab_archive_panel_href: "/gallery/panel?tab=archive&keyword=%E6%A9%98%E7%8C%AB".to_string(),
+            keyword: "橘猫".to_string(),
+            days: 7,
+            accounts: vec![AccountOption {
+                id: "11111111-1111-1111-1111-111111111111".to_string(),
+                label: "a@b.com".to_string(),
+                selected: true,
+            }],
+            clear_href: "/gallery?tab=browse".to_string(),
+            filtered: true,
+        };
+        let html = GalleryPanel { data }.render().expect("渲染图库面板");
+
+        assert!(html.contains("action=\"/gallery\""), "应有筛选表单：{html}");
+        assert!(html.contains("name=\"keyword\""), "应有关键词输入框");
+        assert!(html.contains("value=\"橘猫\""), "关键词要回填");
+        assert!(html.contains("筛选到"), "有筛选时文案要说明：{html}");
+        assert!(
+            html.contains("keyword=%E6%A9%98%E7%8C%AB"),
+            "翻页/切标签链接必须带着关键词：{html}"
+        );
+        assert!(html.contains("<option value=\"7\" selected>"), "天数要回填");
+    }
+
+    #[test]
+    fn empty_filters_produce_empty_suffix() {
+        let suffix = ActiveFilters::default().suffix();
+        assert!(suffix.is_empty(), "没有筛选时不该往链接里塞空参数：{suffix}");
+    }
+
+    #[test]
+    fn days_only_counts_when_positive() {
+        let filters = ActiveFilters {
+            days: 0,
+            ..ActiveFilters::default()
+        };
+        assert!(filters.since().is_none(), "0 天 = 不限时间");
+        let filters = ActiveFilters {
+            days: 7,
+            ..ActiveFilters::default()
+        };
+        assert!(filters.since().is_some(), "7 天应算出起始时间");
     }
 }

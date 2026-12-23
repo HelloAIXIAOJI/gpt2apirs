@@ -47,6 +47,7 @@ pub async fn list_images(
         since: params.hours.map(|hours| {
             chrono::Utc::now() - chrono::Duration::hours(hours.clamp(1, 24 * 365))
         }),
+        keyword: None,
         limit: params.limit.unwrap_or(50),
         offset: params.offset.unwrap_or(0),
     };

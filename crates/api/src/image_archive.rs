@@ -213,6 +213,7 @@ async fn load_all(repo: &ImageAssetRepo) -> anyhow::Result<Vec<ImageAssetRow>> {
             .list(&ImageAssetQuery {
                 account_id: None,
                 since: None,
+                keyword: None,
                 limit: PAGE,
                 offset,
             })

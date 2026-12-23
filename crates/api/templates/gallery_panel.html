@@ -1,6 +1,31 @@
 {% if data.tab == "browse" %}
+<form class="filters" method="get" action="/gallery">
+  <input type="hidden" name="tab" value="browse">
+  <label>关键词
+    <input name="keyword" value="{{ data.keyword }}" placeholder="提示词里的任意词">
+  </label>
+  <label>账号
+    <select name="account">
+      <option value="">全部</option>
+      {% for option in data.accounts %}
+      <option value="{{ option.id }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>时间
+    <select name="days">
+      <option value="0"{% if data.days == 0 %} selected{% endif %}>不限</option>
+      <option value="1"{% if data.days == 1 %} selected{% endif %}>最近 1 天</option>
+      <option value="7"{% if data.days == 7 %} selected{% endif %}>最近 7 天</option>
+      <option value="30"{% if data.days == 30 %} selected{% endif %}>最近 30 天</option>
+    </select>
+  </label>
+  <button type="submit">筛选</button>
+  {% if data.filtered %}<a class="btn btn--ghost" href="{{ data.clear_href }}">清空</a>{% endif %}
+</form>
+
 <div class="panel-head">
-  <span class="muted">共 {{ data.count }} 张 · {{ data.bytes }} · 第 {{ data.page }} / {{ data.pages }} 页</span>
+  <span class="muted">{% if data.filtered %}筛选到 {% endif %}共 {{ data.count }} 张 · {{ data.bytes }} · 第 {{ data.page }} / {{ data.pages }} 页</span>
   <a class="btn btn--ghost" href="/images/download">打包下载</a>
 </div>
 {% if !data.error.is_empty() %}<p class="stat-error">{{ data.error }}</p>{% endif %}
@@ -18,11 +43,11 @@
 </div>
 <nav class="pager">
   {% if data.has_prev %}
-  <a class="btn btn--ghost" href="{{ data.prev_href }}" hx-get="/gallery/panel?tab=browse&page={% if data.has_prev %}{{ data.page }}{% endif %}" hx-target="#gallery-panel" hx-swap="innerHTML" hx-push-url="{{ data.prev_href }}">上一页</a>
+  <a class="btn btn--ghost" href="{{ data.prev_href }}" hx-get="{{ data.prev_panel_href }}" hx-target="#gallery-panel" hx-swap="innerHTML" hx-push-url="{{ data.prev_href }}">上一页</a>
   {% endif %}
   {% if data.has_next %}
   <a class="btn btn--ghost" href="{{ data.next_href }}"
-     hx-get="/gallery/panel?tab=browse&page={% if data.has_next %}{{ data.page + 2 }}{% endif %}"
+     hx-get="{{ data.next_panel_href }}"
      hx-target="#gallery-panel" hx-swap="innerHTML" hx-push-url="{{ data.next_href }}">下一页</a>
   {% endif %}
 </nav>

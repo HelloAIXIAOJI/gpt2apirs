@@ -9,12 +9,12 @@
   <nav class="tabs">
     <a class="tab{% if data.tab == "browse" %} tab--active{% endif %}"
        href="{{ data.tab_browse_href }}"
-       hx-get="/gallery/panel?tab=browse"
+       hx-get="{{ data.tab_browse_panel_href }}"
        hx-target="#gallery-panel" hx-swap="innerHTML"
        hx-push-url="{{ data.tab_browse_href }}">图片浏览</a>
     <a class="tab{% if data.tab == "archive" %} tab--active{% endif %}"
        href="{{ data.tab_archive_href }}"
-       hx-get="/gallery/panel?tab=archive"
+       hx-get="{{ data.tab_archive_panel_href }}"
        hx-target="#gallery-panel" hx-swap="innerHTML"
        hx-push-url="{{ data.tab_archive_href }}">归档</a>
   </nav>
