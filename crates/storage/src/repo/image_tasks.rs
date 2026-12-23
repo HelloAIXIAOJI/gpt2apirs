@@ -64,6 +64,12 @@ pub struct ImageTaskRow {
     pub updated_at: DateTime<Utc>,
     /// 完成时间。
     pub finished_at: Option<DateTime<Utc>>,
+    /// `generate` / `edit`：重试时决定走哪条链路。
+    pub kind: String,
+    /// 提交时的用户请求快照；老任务为 `None`（那时没存）。
+    pub request: Option<Value>,
+    /// 图生图的参考图路径（内容寻址）；重试时从这里读回字节。
+    pub reference_paths: Value,
 }
 
 /// 图片任务按天聚合的一点。
@@ -115,9 +121,15 @@ pub struct NewImageTask {
     pub frame_duration_ms: Option<i32>,
     /// 基础地址。
     pub base_url: String,
+    /// `generate` / `edit`。
+    pub kind: String,
+    /// 用户请求快照（重试用）。
+    pub request: Value,
+    /// 参考图路径列表（图生图才非空）。
+    pub reference_paths: Vec<String>,
 }
 
-const COLUMNS: &str = "id, status, prompt, model, n, response_format, output_format, frame_count, frame_duration_ms, base_url, progress, duration_ms, input_tokens, output_tokens, total_tokens, error, images, created_at, updated_at, finished_at";
+const COLUMNS: &str = "id, status, prompt, model, n, response_format, output_format, frame_count, frame_duration_ms, base_url, progress, duration_ms, input_tokens, output_tokens, total_tokens, error, images, created_at, updated_at, finished_at, kind, request, reference_paths";
 
 /// 任务仓储。
 #[derive(Debug, Clone)]
@@ -136,8 +148,9 @@ impl ImageTaskRepo {
         sqlx::query(
             r#"insert into image_tasks
                 (id, status, prompt, model, n, response_format, output_format,
-                 frame_count, frame_duration_ms, base_url, progress)
-               values ($1, 'queued', $2, $3, $4, $5, $6, $7, $8, $9, '排队中')"#,
+                 frame_count, frame_duration_ms, base_url, progress,
+                 kind, request, reference_paths)
+               values ($1, 'queued', $2, $3, $4, $5, $6, $7, $8, $9, '排队中', $10, $11, $12)"#,
         )
         .bind(task.id)
         .bind(&task.prompt)
@@ -148,9 +161,23 @@ impl ImageTaskRepo {
         .bind(task.frame_count)
         .bind(task.frame_duration_ms)
         .bind(&task.base_url)
+        .bind(&task.kind)
+        .bind(&task.request)
+        .bind(serde_json::json!(task.reference_paths))
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 按 id 取一条（重试要用它的请求快照）。
+    pub async fn get(&self, id: Uuid) -> Result<Option<ImageTaskRow>, StorageError> {
+        let row = sqlx::query_as::<_, ImageTaskRow>(&format!(
+            "select {COLUMNS} from image_tasks where id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     /// 置为运行中；已被删除或不是 queued 时返回 false。

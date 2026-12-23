@@ -42,6 +42,9 @@ async fn insert_progress_finish_and_delete() {
         frame_count: Some(8),
         frame_duration_ms: Some(70),
         base_url: "http://localhost:8000".to_string(),
+        kind: "generate".to_string(),
+        request: serde_json::json!({}),
+        reference_paths: Vec::new(),
     })
     .await
     .expect("写库");
@@ -103,6 +106,9 @@ async fn fail_unfinished_marks_orphans() {
         frame_count: None,
         frame_duration_ms: None,
         base_url: "http://localhost:8000".to_string(),
+        kind: "generate".to_string(),
+        request: serde_json::json!({}),
+        reference_paths: Vec::new(),
     })
     .await
     .expect("写库");
@@ -142,6 +148,9 @@ async fn daily_and_by_model_aggregate_real_rows() {
         frame_count: None,
         frame_duration_ms: None,
         base_url: "http://localhost:8000".to_string(),
+        kind: "generate".to_string(),
+        request: serde_json::json!({}),
+        reference_paths: Vec::new(),
     })
     .await
     .expect("写库");

@@ -25,6 +25,12 @@
           {% if row.images.is_empty() %}<span class="muted">-</span>{% endif %}
         </td>
         <td>
+          {% if row.can_retry %}
+          <form method="post" action="/tasks/retry" class="inline-form">
+            <input type="hidden" name="id" value="{{ row.id }}">
+            <button class="btn btn--ghost" type="submit" title="用当初的请求快照重新跑一次；原记录保留">重试</button>
+          </form>
+          {% endif %}
           <form method="post" action="/tasks/delete" class="inline-form">
             <input type="hidden" name="id" value="{{ row.id }}">
             <button class="btn btn--ghost" type="submit" onclick="return confirm('删除后任务记录不可恢复（运行中的任务会继续跑完但结果丢弃）。确定？')">删除</button>

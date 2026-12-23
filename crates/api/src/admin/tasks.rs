@@ -36,6 +36,11 @@ pub struct TaskRow {
     tokens: String,
     error: String,
     images: Vec<ResultThumb>,
+    /// 能不能重试：失败的任务才给按钮。
+    ///
+    /// 0.1.15 之前的行没有请求快照，点了只会拿一句「没法重试」的提示 ——
+    /// 所以这里不按快照有无来藏按钮，让用户点一次知道原因，比按钮消失好。
+    can_retry: bool,
 }
 
 /// 页面。
@@ -156,6 +161,7 @@ fn load(state: &AppState) -> (Vec<TaskRow>, usize) {
             };
             TaskRow {
                 id: task.id.to_string(),
+                can_retry: task.status.as_str() == "failed",
                 status: task.status.as_str().to_string(),
                 status_class: match task.status.as_str() {
                     "succeeded" => "badge badge--ok".to_string(),
@@ -206,6 +212,27 @@ pub async fn delete(
                 "任务不存在（可能已过期淘汰）".to_string()
             }
         }
+        Err(_) => "任务 id 不合法".to_string(),
+    };
+    Redirect::to(&format!("/tasks?flash={}", encode(&message))).into_response()
+}
+
+/// `POST /tasks/retry` —— 按请求快照重跑一个失败任务。
+///
+/// 不覆盖原任务行：那是历史证据（失败原因、耗时、用量）。重试另起一行。
+pub async fn retry(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<TaskForm>,
+) -> Response {
+    if !has_session(&state, &headers) {
+        return Redirect::to("/").into_response();
+    }
+    let message = match Uuid::parse_str(form.id.trim()) {
+        Ok(id) => match crate::image_tasks::retry(&state, id).await {
+            Ok(new_id) => format!("已重新提交，新任务 {}", &new_id.to_string()[..8]),
+            Err(error) => format!("重试失败：{error}"),
+        },
         Err(_) => "任务 id 不合法".to_string(),
     };
     Redirect::to(&format!("/tasks?flash={}", encode(&message))).into_response()

@@ -84,6 +84,9 @@ fn upstream_error(error: Option<anyhow::Error>) -> ApiError {
     let classified = error
         .as_ref()
         .and_then(|value| value.downcast_ref::<GenerateError>());
+    // 限流/额度耗尽的等待时长与冷却落库用的是同一个算法，不会分叉
+    let retry_after = classified
+        .and_then(|failure| crate::routes::penalty::cooldown_secs(failure.kind, &failure.message));
     ApiError::openai(AppError::Upstream {
         message,
         code: classified
@@ -92,6 +95,7 @@ fn upstream_error(error: Option<anyhow::Error>) -> ApiError {
         retryable: classified.map(|failure| failure.kind.retryable()).unwrap_or(true),
         // 状态码由分类决定：请求级问题必须回 400，否则调用方会当服务端故障去重试
         status: classified.map(|failure| failure.kind.status()).unwrap_or(502),
+        retry_after,
     })
 }
 

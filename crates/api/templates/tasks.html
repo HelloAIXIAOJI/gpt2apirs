@@ -5,7 +5,7 @@
 
 <section class="panel">
   {% if !flash.is_empty() %}<p class="flash">{{ flash }}</p>{% endif %}
-  <p class="muted">异步生图任务只存在内存里，进程重启即清空。</p>
+  <p class="muted">任务落库，重启后仍可查；失败的任务可以按原请求重试（0.1.15 之前创建的任务没有请求快照，不能重试）。</p>
   {% include "tasks_panel.html" %}
 </section>
 {% endblock %}

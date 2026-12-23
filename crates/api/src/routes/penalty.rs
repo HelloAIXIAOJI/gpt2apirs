@@ -33,6 +33,26 @@ const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 /// 给 5 分钟：够账号同步跑一轮，把真实额度写回来。
 const DEFAULT_QUOTA_COOLDOWN: Duration = Duration::from_secs(300);
 
+/// 「这类失败要等多久」的**唯一**算法。
+///
+/// 冷却落库和回给客户端的 `Retry-After` 用的是同一个值 —— 各算各的迟早会分叉。
+/// 返回 `None` 表示这不是「等一会儿就好」的失败，没有可回的时间。
+pub fn cooldown_secs(kind: FailureKind, message: &str) -> Option<u64> {
+    match kind {
+        FailureKind::RateLimited => Some(
+            parse_retry_delay(message)
+                .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN)
+                .as_secs(),
+        ),
+        FailureKind::QuotaExhausted => Some(
+            parse_retry_delay(message)
+                .unwrap_or(DEFAULT_QUOTA_COOLDOWN)
+                .as_secs(),
+        ),
+        _ => None,
+    }
+}
+
 /// 给账号记一次处置。
 ///
 /// 返回值是冷却到什么时候（只有冷却类失败才有），方便调用方回 `Retry-After`。
@@ -42,15 +62,14 @@ pub async fn penalize(
     kind: FailureKind,
     message: &str,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Some(secs) = cooldown_secs(kind, message) {
+        return state
+            .pool
+            .cooldown(account_id, message, Duration::from_secs(secs))
+            .await
+            .ok();
+    }
     match kind {
-        FailureKind::RateLimited => {
-            let wait = parse_retry_delay(message).unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN);
-            state.pool.cooldown(account_id, message, wait).await.ok()
-        }
-        FailureKind::QuotaExhausted => {
-            let wait = parse_retry_delay(message).unwrap_or(DEFAULT_QUOTA_COOLDOWN);
-            state.pool.cooldown(account_id, message, wait).await.ok()
-        }
         other if other.blames_account() => {
             state.pool.handle_invalid(account_id, message).await.ok();
             None

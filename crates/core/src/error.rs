@@ -77,6 +77,10 @@ pub enum AppError {
         retryable: bool,
         /// 上游 HTTP 状态码。
         status: u16,
+        /// 建议多久后再来（秒）；回给客户端 `Retry-After`。
+        ///
+        /// 只有「等一会儿就好」的失败才有：限流、额度耗尽。
+        retry_after: Option<u64>,
     },
 
     /// 超时。

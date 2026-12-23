@@ -258,6 +258,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/tasks", get(admin::tasks::index))
         .route("/tasks/panel", get(admin::tasks::panel))
         .route("/tasks/delete", post(admin::tasks::delete))
+        .route("/tasks/retry", post(admin::tasks::retry))
         .route("/proxy", get(admin::proxy::index))
         .route("/proxy/start", post(admin::proxy::start))
         .route("/proxy/start-cached", post(admin::proxy::start_cached))

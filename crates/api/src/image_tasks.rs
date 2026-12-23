@@ -330,6 +330,65 @@ fn leak_mime(raw: &str) -> &'static str {
     }
 }
 
+/// 提交时的**用户请求快照**：重试时用它重建一个同样的请求。
+///
+/// 为什么单独存：`ImageRequest` 里有 `images`（已上传到上游的引用）、`poll`、
+/// `stream_timeout` 这些**流水线内部状态**，对重试没用，也没法从库里还原。
+/// 真正需要记住的只有用户当初要了什么。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TaskRequestSpec {
+    /// 提示词。
+    pub prompt: String,
+    /// 对外模型名。
+    pub model: String,
+    /// 张数。
+    pub n: u32,
+    /// 输出格式（`png` 等；重试时再解析）。
+    pub output_format: Option<String>,
+    /// GIF 帧数。
+    pub frame_count: Option<u32>,
+    /// GIF 每帧时长（毫秒）。
+    pub frame_duration_ms: Option<u32>,
+    /// 目标质量。
+    pub quality: Option<String>,
+    /// 目标尺寸。
+    pub size: Option<String>,
+}
+
+impl TaskRequestSpec {
+    /// 从请求里抄一份。
+    pub fn from_request(request: &gpt2apirs_generate::ImageRequest) -> Self {
+        Self {
+            prompt: request.prompt.clone(),
+            model: request.model.clone(),
+            n: request.n,
+            output_format: request.output_format.map(|format| format.label().to_string()),
+            frame_count: request.frame_count,
+            frame_duration_ms: request.frame_duration_ms,
+            quality: request.quality.clone(),
+            size: request.size.clone(),
+        }
+    }
+
+    /// 还原成请求。
+    pub fn to_request(&self) -> gpt2apirs_generate::ImageRequest {
+        let mut request = gpt2apirs_generate::ImageRequest::new(self.prompt.clone());
+        request = request.with_n(self.n);
+        request.model = self.model.clone();
+        request.upstream_model =
+            gpt2apirs_generate::models::upstream_model_for(&self.model).to_string();
+        request.output_format = self
+            .output_format
+            .as_deref()
+            .and_then(|raw| gpt2apirs_generate::format::OutputFormat::parse(raw));
+        request.frame_count = self.frame_count;
+        request.frame_duration_ms = self.frame_duration_ms;
+        request.quality = self.quality.clone();
+        request.size = self.size.clone();
+        request
+    }
+}
+
 /// 任务的整体预算。
 ///
 /// 下限 60 秒：单是上游轮询就可能更久，比这更短只会误杀。
@@ -366,9 +425,19 @@ where
 }
 
 /// 任务落库（失败只记日志：数据库抖一下不该让任务本身失败）。
-async fn persist_new(state: &Arc<AppState>, task: &ImageTask) {
+async fn persist_new(
+    state: &Arc<AppState>,
+    task: &ImageTask,
+    kind: &str,
+    spec: &TaskRequestSpec,
+    reference_paths: &[String],
+) {
     let repo = gpt2apirs_storage::repo::ImageTaskRepo::new(state.db.clone());
+    let request = serde_json::to_value(spec).unwrap_or(serde_json::Value::Null);
     let record = gpt2apirs_storage::repo::NewImageTask {
+        kind: kind.to_string(),
+        request,
+        reference_paths: reference_paths.to_vec(),
         id: task.id,
         prompt: task.prompt.clone(),
         model: task.model.clone(),
@@ -422,8 +491,9 @@ pub async fn submit(
     key: Option<crate::auth::ApiKeyIdentity>,
 ) -> Uuid {
     let id = task.id;
+    let spec = TaskRequestSpec::from_request(&request);
     state.image_tasks.insert(task.clone());
-    persist_new(&state, &task).await;
+    persist_new(&state, &task, "generate", &spec, &[]).await;
     tokio::spawn(run(state, id, request, key));
     id
 }
@@ -438,10 +508,86 @@ pub async fn submit_edit(
     key: Option<crate::auth::ApiKeyIdentity>,
 ) -> Uuid {
     let id = task.id;
+    let spec = TaskRequestSpec::from_request(&request);
+    // 参考图在**提交时**就落盘：失败任务要能重试，进程重启也要能重试。
+    // 以前只在成功后才落盘，于是编辑任务一失败就再也重建不出来。
+    let reference_paths: Vec<String> = crate::references::persist_all(&prepared)
+        .into_iter()
+        .map(|saved| saved.rel_path)
+        .collect();
     state.image_tasks.insert(task.clone());
-    persist_new(&state, &task).await;
+    persist_new(&state, &task, "edit", &spec, &reference_paths).await;
     tokio::spawn(run_edit(state, id, request, prepared, input_tokens, key));
     id
+}
+
+/// 重试一个失败任务：按快照重建请求，起一个**新**任务。
+///
+/// 为什么不复用原任务行：原行是历史记录（失败原因、耗时、用量），
+/// 覆盖掉就丢证据了。重试产出的新任务有自己的 id，两行各自可查。
+///
+/// 返回新任务 id。
+pub async fn retry(state: &Arc<AppState>, id: Uuid) -> Result<Uuid, String> {
+    let repo = gpt2apirs_storage::repo::ImageTaskRepo::new(state.db.clone());
+    let row = repo
+        .get(id)
+        .await
+        .map_err(|error| format!("读任务失败：{error}"))?
+        .ok_or_else(|| "任务不存在".to_string())?;
+    let spec: TaskRequestSpec = row
+        .request
+        .clone()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .ok_or_else(|| {
+            "这个任务没有请求快照（0.1.15 之前创建的），没法重试；请重新提交".to_string()
+        })?;
+    let request = spec.to_request();
+    let now = chrono::Utc::now();
+    let new_id = Uuid::new_v4();
+    let task = ImageTask {
+        id: new_id,
+        status: TaskStatus::Queued,
+        prompt: request.prompt.clone(),
+        model: row.model.clone(),
+        n: request.n,
+        response_format: row.response_format.clone(),
+        output_format: request.output_format.map(|format| format.label().to_string()),
+        frame_count: request.frame_count,
+        frame_duration_ms: request.frame_duration_ms,
+        base_url: row.base_url.clone(),
+        created_at: now,
+        updated_at: now,
+        finished_at: None,
+        images: Vec::new(),
+        error: None,
+        progress: "排队中".to_string(),
+        duration_ms: None,
+        input_tokens: 0,
+        output_tokens: 0,
+    };
+
+    if row.kind == "edit" {
+        let paths: Vec<String> =
+            serde_json::from_value(row.reference_paths.clone()).unwrap_or_default();
+        if paths.is_empty() {
+            return Err("参考图记录是空的，没法重试图生图".to_string());
+        }
+        let root = gpt2apirs_core::paths::data_dir()
+            .map_err(|error| format!("定位数据目录失败：{error}"))?;
+        let mut prepared = Vec::with_capacity(paths.len());
+        for rel_path in paths {
+            let absolute = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let bytes = std::fs::read(&absolute).map_err(|error| {
+                format!("参考图读不回来（{rel_path}）：{error}；可能已被清理，请重新提交")
+            })?;
+            prepared.push((bytes, rel_path));
+        }
+        // 参考图的输入 token 当初就没落库，重试按 0 记（只影响用量展示）
+        submit_edit(state.clone(), task, request, prepared, 0, None).await;
+    } else {
+        submit(state.clone(), task, request, None).await;
+    }
+    Ok(new_id)
 }
 
 async fn run_edit(
@@ -734,6 +880,37 @@ mod tests {
         store.insert(task());
         assert!(store.get(id_first).is_none(), "最老终态应被淘汰");
         assert_eq!(store.list(None).len(), 2);
+    }
+
+    /// 重试的全部前提：快照能原样还原成同一个请求。
+    ///
+    /// 漏一个字段，重试出来的就不是用户当初要的东西 —— 而且是静默的偏差，
+    /// 用户只会觉得「重试的结果不太对」。
+    #[test]
+    fn request_spec_round_trips_every_field() {
+        let mut original = gpt2apirs_generate::ImageRequest::new("画一只猫").with_n(3);
+        original.model = "image".to_string();
+        original.output_format = Some(gpt2apirs_generate::format::OutputFormat::Png);
+        original.frame_count = Some(8);
+        original.frame_duration_ms = Some(70);
+        original.quality = Some("high".to_string());
+        original.size = Some("1024x1024".to_string());
+
+        let spec = TaskRequestSpec::from_request(&original);
+        // 过一遍 JSON：库里存的就是 JSON
+        let json = serde_json::to_value(&spec).expect("序列化");
+        let back: TaskRequestSpec = serde_json::from_value(json).expect("反序列化");
+        let rebuilt = back.to_request();
+
+        assert_eq!(rebuilt.prompt, original.prompt);
+        assert_eq!(rebuilt.model, original.model);
+        assert_eq!(rebuilt.upstream_model, original.upstream_model);
+        assert_eq!(rebuilt.n, original.n);
+        assert_eq!(rebuilt.output_format, original.output_format);
+        assert_eq!(rebuilt.frame_count, original.frame_count);
+        assert_eq!(rebuilt.frame_duration_ms, original.frame_duration_ms);
+        assert_eq!(rebuilt.quality, original.quality);
+        assert_eq!(rebuilt.size, original.size);
     }
 
     #[test]

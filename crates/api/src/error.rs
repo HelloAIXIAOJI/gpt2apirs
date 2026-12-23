@@ -123,11 +123,14 @@ impl IntoResponse for ApiError {
 
         let code = self.error.error_code().to_string();
         let mut response = (status, Json(payload)).into_response();
-        if let AppError::RateLimited {
-            retry_after: Some(secs),
-            ..
-        } = &self.error
-        {
+        // 上游限流同样要告诉客户端等多久 —— 以前只有我们自己产生的
+        // `RateLimited` 才带头，上游 429 一路裸奔，客户端只能瞎重试。
+        let retry_after = match &self.error {
+            AppError::RateLimited { retry_after, .. } => *retry_after,
+            AppError::Upstream { retry_after, .. } => *retry_after,
+            _ => None,
+        };
+        if let Some(secs) = retry_after {
             if let Ok(value) = axum::http::HeaderValue::from_str(&secs.to_string()) {
                 response
                     .headers_mut()
@@ -154,6 +157,49 @@ mod tests {
         assert_eq!(body["error"]["message"], "bad key");
         assert_eq!(body["error"]["type"], "authentication_error");
         assert_eq!(body["error"]["code"], "invalid_api_key");
+    }
+
+    /// 上游限流必须带 `Retry-After`：客户端才知道等多久。
+    ///
+    /// 以前只有我们自己产生的 `AppError::RateLimited` 才发这个头，
+    /// 上游 429 一路裸奔 —— 而这条链路恰恰是限流最常发生的地方。
+    #[tokio::test]
+    async fn upstream_rate_limit_carries_retry_after() {
+        let err = ApiError::openai(AppError::Upstream {
+            message: "请等待约 3 分钟后再试".to_string(),
+            code: "rate_limited".to_string(),
+            retryable: true,
+            status: 429,
+            retry_after: Some(180),
+        });
+        let response = err.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("180"),
+            "限流响应必须带 Retry-After"
+        );
+    }
+
+    #[test]
+    fn errors_without_cooldown_have_no_retry_after() {
+        let err = ApiError::openai(AppError::Upstream {
+            message: "上游返回 500".to_string(),
+            code: "upstream_error".to_string(),
+            retryable: true,
+            status: 502,
+            retry_after: None,
+        });
+        assert!(
+            err.into_response()
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none(),
+            "不是冷却类失败就不该给等待时间"
+        );
     }
 
     #[test]

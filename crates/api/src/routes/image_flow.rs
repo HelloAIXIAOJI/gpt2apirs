@@ -215,11 +215,14 @@ pub(crate) fn slot_error(error: GenerateError) -> ApiError {
         FailureKind::QuotaExhausted | FailureKind::RateLimited => 503,
         _ => 502,
     };
+    // 限流/额度耗尽的等待时长与冷却落库用的是同一个算法，不会分叉
+    let retry_after = crate::routes::penalty::cooldown_secs(error.kind, &error.message);
     ApiError::openai(AppError::Upstream {
         message: error.message,
         code: error.kind.code().to_string(),
         retryable: error.kind.retryable(),
         status,
+        retry_after,
     })
 }
 
