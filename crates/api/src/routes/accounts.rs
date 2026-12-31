@@ -319,6 +319,10 @@ pub struct ImportResponse {
     pub items: Vec<ImportItem>,
     /// 导入后自动清理掉的无效号数量（设置项 account_prune_invalid_on_import 打开时才可能非 0）。
     pub pruned: usize,
+    /// 导入后批量关闭了记忆的账号数量（设置项 account_disable_memory_on_import 打开时才可能非 0）。
+    pub memory_disabled: usize,
+    /// 关闭记忆失败的账号数量（原因已逐条打日志）。
+    pub memory_failed: usize,
     /// OAuth 流程自动触发的配额同步操作 ID（只有 OAuth 会带）。
     ///
     /// 单账号导入顺手同步一次很便宜；批量导入不自动做，
@@ -365,7 +369,7 @@ pub async fn create_accounts(
         )));
     }
 
-    let (report, pruned) = upsert_and_prune(&state, &new_accounts).await?;
+    let (report, effects) = upsert_and_prune(&state, &new_accounts).await?;
 
     let mut items: Vec<ImportItem> = report
         .inserted
@@ -387,20 +391,36 @@ pub async fn create_accounts(
         merged: report.merged_count(),
         skipped: report.skipped_blank,
         items,
-        pruned,
+        pruned: effects.pruned,
+        memory_disabled: effects.memory_disabled,
+        memory_failed: effects.memory_failed,
         // 批量导入不自动同步配额：账号多时会瞬间打出大量上游请求
         sync_operation_id: None,
     }))
 }
 
-/// 导入的唯一入口：写库 → 重载快照 → 按设置清理无效号。
+/// 导入时顺带做的动作统计。
+///
+/// 两个开关（清理无效号 / 关闭记忆）都可能开，各自有成功与失败；
+/// 失败**不打断导入**，但要让用户看得见数字、日志里查得到原因。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImportSideEffects {
+    /// 导入后清理掉的无效号数量。
+    pub pruned: usize,
+    /// 导入后关闭记忆成功的数量。
+    pub memory_disabled: usize,
+    /// 关闭记忆失败的数量。
+    pub memory_failed: usize,
+}
+
+/// 导入的唯一入口：写库 → 重载快照 → 按设置清理无效号 / 关闭记忆。
 ///
 /// API 与后台导入表单都走这里 —— 两条路径各写一遍会让「导入后清理」
 /// 只在其中一条生效，用户从页面导入时看着像是设置没起作用。
 pub async fn upsert_and_prune(
     state: &Arc<AppState>,
     accounts: &[gpt2apirs_account::NewAccount],
-) -> Result<(gpt2apirs_account::UpsertReport, usize), ApiError> {
+) -> Result<(gpt2apirs_account::UpsertReport, ImportSideEffects), ApiError> {
     let report = state
         .pool
         .repo()
@@ -418,7 +438,97 @@ pub async fn upsert_and_prune(
     } else {
         0
     };
-    Ok((report, pruned))
+
+    // 导入后批量关闭记忆（默认关）：开关打开才做，失败只记日志，不影响导入结果
+    let (memory_disabled, memory_failed) = if disable_memory_on_import_enabled(&state.settings) {
+        let mut targets: Vec<Uuid> = report.inserted.iter().map(|a| a.id).collect();
+        targets.extend(report.merged.iter().map(|a| a.id));
+        let (ok, failed) = set_memory_for_accounts(state, &targets, false).await;
+        tracing::info!(
+            requested = targets.len(),
+            disabled = ok,
+            failed,
+            "导入后批量关闭账号记忆"
+        );
+        (ok, failed)
+    } else {
+        (0, 0)
+    };
+    Ok((
+        report,
+        ImportSideEffects {
+            pruned,
+            memory_disabled,
+            memory_failed,
+        },
+    ))
+}
+
+/// 「导入后批量关闭记忆」的设置项键名。
+const MEMORY_SETTING_KEY: &str = "account_disable_memory_on_import";
+
+/// 设置项是否打开（认 on/true/1/yes，和 prune 那个保持同一套解析）。
+fn disable_memory_on_import_enabled(settings: &gpt2apirs_core::RuntimeSettings) -> bool {
+    let value = settings.get_string(MEMORY_SETTING_KEY);
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "on" | "true" | "1" | "yes"
+    )
+}
+
+/// 同时设置几个账号的记忆开关：太高会撞上游限流。
+const MEMORY_CONCURRENCY: usize = 4;
+
+/// 批量设置账号的记忆总开关，返回（成功数, 失败数）。
+///
+/// 只动开关，**不清**已保存的记忆。失败不中断整批：逐个记日志，
+/// 最后打一条汇总（含 requested / ok / failed），调用方拿它回给用户。
+pub async fn set_memory_for_accounts(
+    state: &Arc<AppState>,
+    ids: &[Uuid],
+    enabled: bool,
+) -> (usize, usize) {
+    if ids.is_empty() {
+        return (0, 0);
+    }
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for chunk in ids.chunks(MEMORY_CONCURRENCY) {
+        let mut set = tokio::task::JoinSet::new();
+        for id in chunk {
+            let state = state.clone();
+            let id = *id;
+            set.spawn(async move {
+                (id, crate::library::set_memory_enabled(&state, Some(id), enabled).await)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((_, Ok(_))) => ok += 1,
+                Ok((id, Err(error))) => {
+                    failed += 1;
+                    tracing::warn!(
+                        account = %id,
+                        enabled,
+                        error = %error.error.message(),
+                        "设置账号记忆开关失败"
+                    );
+                }
+                Err(join) => {
+                    failed += 1;
+                    tracing::warn!(%join, "设置账号记忆开关任务异常");
+                }
+            }
+        }
+    }
+    tracing::info!(
+        requested = ids.len(),
+        ok,
+        failed,
+        enabled,
+        "批量设置账号记忆开关完成"
+    );
+    (ok, failed)
 }
 
 /// 「导入后清理无效号」的设置项键名。
@@ -971,6 +1081,9 @@ pub async fn oauth_finish(
         // OAuth 这条路刚拿到的新凭据，且下面就会同步配额——同步本身就能发现失效，
         // 不用再叠一层「导入后清理」。
         pruned: 0,
+        // OAuth 导入不自动关记忆（它走的不是 upsert_and_prune 那条路）
+        memory_disabled: 0,
+        memory_failed: 0,
         sync_operation_id,
     }))
 }
@@ -1045,6 +1158,29 @@ mod tests {
             map.insert((*key).to_string(), value.clone());
         }
         gpt2apirs_core::RuntimeSettings::new(map)
+    }
+
+    /// 导入后关记忆：默认关，且只认明确的 on。
+    ///
+    /// 默认关的理由和 prune 一样：它会对每个账号多打一次上游接口，
+    /// 而且改的是账号状态 —— 用户没要求就不该替他改。
+    #[test]
+    fn disable_memory_on_import_is_off_by_default() {
+        let empty = settings(&[]);
+        assert!(!disable_memory_on_import_enabled(&empty));
+        assert!(!disable_memory_on_import_enabled(&settings(&[(MEMORY_SETTING_KEY, json!("off"))])));
+        for value in ["on", "ON", "true", "1", "yes"] {
+            assert!(
+                disable_memory_on_import_enabled(&settings(&[(MEMORY_SETTING_KEY, json!(value))])),
+                "{value} 应被当成打开"
+            );
+        }
+        for value in ["", "off", "maybe", "2"] {
+            assert!(
+                !disable_memory_on_import_enabled(&settings(&[(MEMORY_SETTING_KEY, json!(value))])),
+                "{value} 不该打开"
+            );
+        }
     }
 
     #[test]

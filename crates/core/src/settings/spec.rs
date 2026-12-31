@@ -385,6 +385,15 @@ pub static STRING_SPECS: &[StringSpec] = &[
                       网络错误与 5xx 一律保留（删错了要用户重新导一遍）。",
     },
     StringSpec {
+        key: "account_disable_memory_on_import",
+        default: "off",
+        max_len: 8,
+        restart_required: false,
+        description: "导入账号后批量关闭它们的记忆功能：off / on（默认 off）。\n\
+                      打开后每导入一个账号会多打一次上游接口（设置账号级记忆开关）。\n\
+                      只关开关，不清已保存的记忆；不影响账号页的批量关闭按钮。",
+    },
+    StringSpec {
         key: "chat_blocked_keywords",
     default: "",
     max_len: 2000,
@@ -439,6 +448,9 @@ mod tests {
         let prune = string_spec("account_prune_invalid_on_import")
             .expect("导入清理开关应存在");
         assert_eq!(prune.default, "off", "导入后删无效号必须默认关");
+        let memory = string_spec("account_disable_memory_on_import")
+            .expect("导入关记忆开关应存在");
+        assert_eq!(memory.default, "off", "导入后批量关记忆必须默认关");
         assert_eq!(
             spec("image_archive_threshold_mb").default,
             0.0,

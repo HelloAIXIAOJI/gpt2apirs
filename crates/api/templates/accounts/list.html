@@ -111,6 +111,8 @@
       </select>
       <button class="btn btn--ghost" type="submit" name="action" value="move_bucket">移动</button>
       <button class="btn btn--ghost" type="submit" name="action" value="enable">启用</button>
+      <button class="btn btn--ghost" type="submit" name="action" value="disable_memory"
+              onclick="return confirm('关闭所选账号的记忆开关？只关开关，不会清掉已保存的记忆。')">关闭记忆</button>
       <button class="btn btn--ghost" type="submit" name="action" value="disable">禁用</button>
       <button class="btn btn--ghost" type="submit" name="action" value="export">导出</button>
       <button class="btn btn--danger" type="submit" name="action" value="remove_abnormal" onclick="return confirm('确定移除当前筛选里状态为异常的账号？')">移除异常账号</button>

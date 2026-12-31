@@ -161,15 +161,24 @@ pub async fn import_accounts(
     }
     // 与 API 导入共用一个入口：否则「导入后清理无效号」只在 API 那条路生效
     match crate::routes::accounts::upsert_and_prune(&state, &accounts).await {
-        Ok((report, pruned)) => {
+        Ok((report, effects)) => {
             let mut message = format!(
                 "导入完成：新增 {} 个，合并 {} 个，空行跳过 {} 个",
                 report.inserted.len(),
                 report.merged.len(),
                 report.skipped_blank
             );
-            if pruned > 0 {
-                message.push_str(&format!("，已清理无效号 {pruned} 个"));
+            if effects.pruned > 0 {
+                message.push_str(&format!("，已清理无效号 {} 个", effects.pruned));
+            }
+            if effects.memory_disabled > 0 {
+                message.push_str(&format!("，已关闭记忆 {} 个", effects.memory_disabled));
+            }
+            if effects.memory_failed > 0 {
+                message.push_str(&format!(
+                    "，关闭记忆失败 {} 个（原因见日志）",
+                    effects.memory_failed
+                ));
             }
             redirect_with_flash(&back, &message)
         }
@@ -315,7 +324,12 @@ pub async fn batch(
         Ok(ids) => ids,
         Err(error) => return redirect_with_flash(&back, &format!("解析作用域失败：{error}")),
     };
-    if ids.is_empty() && matches!(form.action.as_str(), "delete" | "enable" | "disable" | "export") {
+    if ids.is_empty()
+        && matches!(
+            form.action.as_str(),
+            "delete" | "enable" | "disable" | "export" | "disable_memory"
+        )
+    {
         return redirect_with_flash(&back, "没有符合条件的目标账号");
     }
     match form.action.as_str() {
@@ -404,6 +418,15 @@ pub async fn batch(
             redirect_with_flash(
                 &back,
                 &format!("已移动 {moved} 个账号，失败 {failed} 个"),
+            )
+        }
+        // 批量关记忆：**不受**导入开关影响，随时可用。只动开关，不清已保存的记忆。
+        "disable_memory" => {
+            let (ok, failed) =
+                crate::routes::accounts::set_memory_for_accounts(&state, &ids, false).await;
+            redirect_with_flash(
+                &back,
+                &format!("已关闭 {ok} 个账号的记忆开关，失败 {failed} 个"),
             )
         }
         "enable" | "disable" => {
